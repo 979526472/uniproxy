@@ -141,6 +141,8 @@ struct NodeView {
     supported: bool,
     active: bool,
     latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_error: Option<String>,
     source_sub: Option<String>,
     ip_preference: Option<IpPreference>,
 }
@@ -875,6 +877,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let active_tag = state.active_node_tag.read().unwrap().clone();
             let lats = state.latencies_ms.read().unwrap().clone();
+            let lat_errs = state.latency_errors.read().unwrap().clone();
             let nodes: Vec<NodeView> = state
                 .nodes
                 .read()
@@ -889,6 +892,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                     supported: n.supported,
                     active: n.tag == active_tag,
                     latency_ms: lats.get(&n.tag).copied(),
+                    latency_error: lat_errs.get(&n.tag).cloned(),
                     source_sub: n.source_sub.clone(),
                     ip_preference: n.ip_preference,
                 })
@@ -1562,15 +1566,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                         let tag = node.tag.clone();
                         let res =
                             test_node_latency_with_target_and_pref(&node, &tid, global_pref).await;
-                        let ms = match res {
-                            Ok(v) => v as i64,
-                            Err(_) => -1,
-                        };
-                        st_item
-                            .latencies_ms
-                            .write()
-                            .unwrap()
-                            .insert(tag.clone(), ms);
+                        let ms = st_item.record_latency_result(&tag, res);
                         {
                             let mut prog = st_item.speedtest_progress.write().unwrap();
                             prog.completed += 1;

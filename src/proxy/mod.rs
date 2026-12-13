@@ -196,6 +196,7 @@ pub struct AppState {
     pub auth_sessions: RwLock<VecDeque<String>>,
     pub prev_cpu_stat: Mutex<Option<(u64, u64)>>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
+    pub latency_errors: RwLock<HashMap<String, String>>,
     pub speedtest_progress: RwLock<SpeedtestProgress>,
     pub pool: Arc<FakeIpPool>,
     pub rules: Arc<DomainRules>,
@@ -290,6 +291,7 @@ impl AppState {
             auth_sessions: RwLock::new(VecDeque::with_capacity(16)),
             prev_cpu_stat: Mutex::new(None),
             latencies_ms: RwLock::new(HashMap::new()),
+            latency_errors: RwLock::new(HashMap::new()),
             speedtest_progress: RwLock::new(SpeedtestProgress::default()),
             pool,
             rules,
@@ -619,10 +621,42 @@ impl AppState {
             }
             let mut lats = self.latencies_ms.write().unwrap();
             if let Some(v) = lats.remove(original_tag) {
-                lats.insert(new_tag, v);
+                lats.insert(new_tag.clone(), v);
+            }
+            let mut errs = self.latency_errors.write().unwrap();
+            if let Some(e) = errs.remove(original_tag) {
+                errs.insert(new_tag, e);
             }
         }
         Ok(())
+    }
+
+    /// Record a node latency probe result in memory, clearing any previous error on success
+    /// or saving a bounded error message on failure.
+    pub fn record_latency_result(&self, tag: &str, result: Result<u64, String>) -> i64 {
+        match result {
+            Ok(ms) => {
+                let v = ms as i64;
+                self.latencies_ms
+                    .write()
+                    .unwrap()
+                    .insert(tag.to_string(), v);
+                self.latency_errors.write().unwrap().remove(tag);
+                v
+            }
+            Err(err) => {
+                let cleaned: String = err.trim().chars().take(160).collect();
+                self.latencies_ms
+                    .write()
+                    .unwrap()
+                    .insert(tag.to_string(), -1);
+                self.latency_errors
+                    .write()
+                    .unwrap()
+                    .insert(tag.to_string(), cleaned);
+                -1
+            }
+        }
     }
 
     pub fn get_outbound_groups(&self) -> Vec<OutboundGroup> {
@@ -793,8 +827,10 @@ impl AppState {
         }
         {
             let mut lats = self.latencies_ms.write().unwrap();
+            let mut errs = self.latency_errors.write().unwrap();
             for tag in &tag_set {
                 lats.remove(*tag);
+                errs.remove(*tag);
             }
         }
         self.reconcile_domain_groups();
@@ -1028,8 +1064,10 @@ impl AppState {
         }
         {
             let mut map = self.latencies_ms.write().unwrap();
+            let mut errs = self.latency_errors.write().unwrap();
             for t in removed_tags {
                 map.remove(t);
+                errs.remove(t);
             }
         }
     }
@@ -1584,31 +1622,23 @@ pub async fn run_urltest_for_group(
     }
 
     let mut best: Option<(String, u64)> = None;
-    let mut updates = Vec::new();
+    let mut updates: Vec<(String, Result<u64, String>)> = Vec::new();
     let mut tested = 0usize;
 
     for h in handles {
         if let Ok((tag, res)) = h.await {
             tested += 1;
-            match res {
-                Ok(ms) => {
-                    updates.push((tag.clone(), ms as i64));
-                    if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
-                        best = Some((tag, ms));
-                    }
-                }
-                Err(_) => {
-                    updates.push((tag, -1));
+            if let Ok(ms) = res {
+                if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
+                    best = Some((tag.clone(), ms));
                 }
             }
+            updates.push((tag, res));
         }
     }
 
-    {
-        let mut lat_map = state.latencies_ms.write().unwrap();
-        for (tag, ms) in updates {
-            lat_map.insert(tag, ms);
-        }
+    for (tag, res) in updates {
+        state.record_latency_result(&tag, res);
     }
 
     let now = now_unix_secs();
@@ -4310,5 +4340,85 @@ mod tests {
             .apply_subscription_result("sub_dyn", Err("network error".into()), None)
             .is_err());
         assert_eq!(st.nodes.read().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn test_record_latency_result_tracks_and_clears_errors() {
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![dummy_node_ep("N-1", "198.51.100.1", 443)],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        // Failure records -1 and stores bounded error message
+        let ms = st.record_latency_result(
+            "N-1",
+            Err("WS handshake failed: HTTP/1.1 403 Forbidden".into()),
+        );
+        assert_eq!(ms, -1);
+        assert_eq!(st.latencies_ms.read().unwrap().get("N-1"), Some(&-1));
+        assert_eq!(
+            st.latency_errors
+                .read()
+                .unwrap()
+                .get("N-1")
+                .map(String::as_str),
+            Some("WS handshake failed: HTTP/1.1 403 Forbidden")
+        );
+
+        // Renaming node migrates both latency and error
+        let renamed = dummy_node_ep("N-1-RENAMED", "198.51.100.1", 443);
+        st.update_node_by_tag("N-1", renamed).unwrap();
+        assert!(!st.latency_errors.read().unwrap().contains_key("N-1"));
+        assert_eq!(
+            st.latency_errors
+                .read()
+                .unwrap()
+                .get("N-1-RENAMED")
+                .map(String::as_str),
+            Some("WS handshake failed: HTTP/1.1 403 Forbidden")
+        );
+
+        // Success overwrites latency and clears previous error
+        let ok_ms = st.record_latency_result("N-1-RENAMED", Ok(128));
+        assert_eq!(ok_ms, 128);
+        assert_eq!(
+            st.latencies_ms.read().unwrap().get("N-1-RENAMED"),
+            Some(&128)
+        );
+        assert!(!st
+            .latency_errors
+            .read()
+            .unwrap()
+            .contains_key("N-1-RENAMED"));
+
+        // Overlong error is truncated to 160 chars, and deleting node cleans it up
+        let long_err = "x".repeat(300);
+        st.record_latency_result("N-1-RENAMED", Err(long_err));
+        assert_eq!(
+            st.latency_errors
+                .read()
+                .unwrap()
+                .get("N-1-RENAMED")
+                .map(|s| s.chars().count()),
+            Some(160)
+        );
+        st.delete_node_by_tag("N-1-RENAMED").unwrap();
+        assert!(!st
+            .latency_errors
+            .read()
+            .unwrap()
+            .contains_key("N-1-RENAMED"));
     }
 }

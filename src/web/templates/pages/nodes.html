@@ -46,7 +46,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span class="badge ok" id="st-prog-ok">成功 0</span>
-          <span class="badge err" id="st-prog-fail">超时 0</span>
+          <span class="badge err" id="st-prog-fail">失败 0</span>
           <span class="muted" id="st-prog-count">0 / 0</span>
         </div>
       </div>
@@ -62,7 +62,7 @@
       </div>
       <div class="batch-bar-right">
         <button type="button" class="sm pri" id="btn-test-selected" onclick="testSelectedNodes()" disabled>⚡ 测速选中</button>
-        <button type="button" class="sm sec" id="btn-select-timeout" onclick="selectTimeoutNodes()">⏱ 选中超时 (0)</button>
+        <button type="button" class="sm sec" id="btn-select-timeout" onclick="selectTimeoutNodes()">⏱ 选中失败 (0)</button>
         <button type="button" class="sm sec" id="btn-clear-selection" onclick="clearNodeSelection()" style="display:none;">取消选择</button>
         <button type="button" class="sm danger" id="btn-delete-selected" onclick="deleteSelectedNodes()" disabled>🗑 删除选中</button>
       </div>

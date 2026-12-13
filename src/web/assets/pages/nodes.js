@@ -195,7 +195,7 @@ function syncSpeedtestProgress(s) {
       document.getElementById('st-prog-pct').textContent = `${pct}%`;
       document.getElementById('st-prog-current').textContent = p.current_tag ? `最近完成: ${p.current_tag}` : '正在并发探测节点延迟...';
       document.getElementById('st-prog-ok').textContent = `成功 ${p.succeeded}`;
-      document.getElementById('st-prog-fail').textContent = `超时 ${p.failed}`;
+      document.getElementById('st-prog-fail').textContent = `失败 ${p.failed}`;
       document.getElementById('st-prog-count').textContent = `${p.completed} / ${p.total}`;
       document.getElementById('st-prog-fill').style.width = `${pct}%`;
     }
@@ -214,11 +214,11 @@ function syncSpeedtestProgress(s) {
         document.getElementById('st-prog-pct').textContent = '100%';
         document.getElementById('st-prog-current').textContent = '';
         document.getElementById('st-prog-ok').textContent = `成功 ${p.succeeded}`;
-        document.getElementById('st-prog-fail').textContent = `超时 ${p.failed}`;
+        document.getElementById('st-prog-fail').textContent = `失败 ${p.failed}`;
         document.getElementById('st-prog-count').textContent = `${p.completed} / ${p.total}`;
         document.getElementById('st-prog-fill').style.width = '100%';
       }
-      toast(`测速完成：成功 ${p.succeeded}，超时 ${p.failed}`);
+      toast(`测速完成：成功 ${p.succeeded}，失败 ${p.failed}`);
     } else if (box && !p.running && p.total === 0) {
       box.classList.remove('show');
     }
@@ -264,7 +264,7 @@ function syncNodeBatchBar(filteredNodes) {
     testSelBtn.textContent = totalSelected > 0 ? `⚡ 测速选中 (${totalSelected})` : '⚡ 测速选中';
   }
   if (timeoutBtn) {
-    timeoutBtn.textContent = `⏱ 选中超时 (${timeoutCount})`;
+    timeoutBtn.textContent = `⏱ 选中失败 (${timeoutCount})`;
   }
   if (clearBtn) {
     clearBtn.style.display = totalSelected > 0 ? '' : 'none';
@@ -301,12 +301,12 @@ function selectTimeoutNodes() {
   const nodes = getFilteredNodes(STATE);
   const timeouts = nodes.filter(n => n.latency_ms != null && n.latency_ms < 0);
   if (!timeouts.length) {
-    toast('当前列表暂无测速超时的节点（请先执行测速）');
+    toast('当前列表暂无测速失败的节点（请先执行测速）');
     return;
   }
   for (const n of timeouts) SELECTED_NODE_TAGS.add(n.tag);
   renderNodes(STATE);
-  toast(`已选中 ${timeouts.length} 个超时节点`);
+  toast(`已选中 ${timeouts.length} 个失败节点`);
 }
 function clearNodeSelection() {
   SELECTED_NODE_TAGS.clear();
@@ -368,7 +368,7 @@ function renderNodes(s) {
     kw,
     sel: Array.from(SELECTED_NODE_TAGS),
     subs: (s.subscriptions || []).map(x => [x.id, x.name]),
-    nodes: nodes.map(n => [n.tag, n.active, n.latency_ms, n.ip_preference, n.supported, n.transport, n.server, n.port, n.source_sub])
+    nodes: nodes.map(n => [n.tag, n.active, n.latency_ms, n.latency_error || '', n.ip_preference, n.supported, n.transport, n.server, n.port, n.source_sub])
   });
   if (renderSig === LAST_NODES_RENDER_SIG) {
     return;
@@ -388,9 +388,27 @@ function renderNodes(s) {
     return;
   }
 
+  const formatLatencyFailureBadge = err => {
+    const raw = (err || '').trim();
+    if (!raw || /timeout|timed out/i.test(raw)) {
+      return `<span class="badge err" title="${esc(raw || '请求超时')}">超时</span>`;
+    }
+    const httpMatch = raw.match(/HTTP\/\S+\s+(\d{3})/i);
+    if (httpMatch) {
+      return `<span class="badge err" title="${esc(raw)}">失败 (${httpMatch[1]})</span>`;
+    }
+    if (/tls|cert|handshake/i.test(raw)) {
+      return `<span class="badge err" title="${esc(raw)}">握手失败</span>`;
+    }
+    if (/refused|reset|eof|closed|unreachable/i.test(raw)) {
+      return `<span class="badge err" title="${esc(raw)}">连接失败</span>`;
+    }
+    return `<span class="badge err" title="${esc(raw)}">失败</span>`;
+  };
+
   const latHtml = n => n.latency_ms == null
     ? '<span class="badge">未测速</span>'
-    : (n.latency_ms < 0 ? '<span class="badge err">超时</span>' : `<span class="badge ok">${n.latency_ms} ms</span>`);
+    : (n.latency_ms < 0 ? formatLatencyFailureBadge(n.latency_error) : `<span class="badge ok">${n.latency_ms} ms</span>`);
 
   if (NODE_VIEW_MODE === 'list') {
     const pageSelected = pageNodes.filter(n => SELECTED_NODE_TAGS.has(n.tag)).length;
