@@ -13,8 +13,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 
-pub const VERSION: &str = env!("ZXPROXY_VERSION");
-pub const RELEASE_TIME: &str = env!("ZXPROXY_RELEASE_TIME");
+pub const VERSION: &str = env!("UNIPROXY_VERSION");
+pub const RELEASE_TIME: &str = env!("UNIPROXY_RELEASE_TIME");
 
 const MAX_PORT_BIND_RETRIES: u16 = 10;
 
@@ -175,7 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // CLI helper: clean up any leftover ZXPROXY iptables rules and exit
+    // CLI helper: clean up any leftover UNIPROXY iptables rules and exit
     if args.iter().any(|a| a == "--cleanup") {
         let lan_arg = parse_arg(&args, "--lan-if", "");
         let lan_opt = sys::detect_tproxy_lan_if(if lan_arg.is_empty() {
@@ -184,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(lan_arg.as_str())
         });
         sys::cleanup_all_tproxy(lan_opt.as_deref());
-        println!("[sys] cleaned up all ZXPROXY transparent proxy rules");
+        println!("[sys] cleaned up all UNIPROXY transparent proxy rules");
         return Ok(());
     }
 
@@ -276,6 +276,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
     sys::disable_tproxy(lan_if_opt.as_deref());
+
+    // Defense-in-depth: ensure transparent proxy rules are cleaned on panic (including panic = "abort")
+    // or any early exit from main().
+    let panic_lan = lan_if_opt.clone();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        sys::disable_tproxy(panic_lan.as_deref());
+        prev_hook(info);
+    }));
+    struct TproxyCleanupGuard(Option<String>);
+    impl Drop for TproxyCleanupGuard {
+        fn drop(&mut self) {
+            sys::disable_tproxy(self.0.as_deref());
+        }
+    }
+    let _tproxy_cleanup_guard = TproxyCleanupGuard(lan_if_opt.clone());
 
     let dns_listen_arg = parse_arg(&args, "--dns-listen", "");
     let dns_listen: SocketAddr = if dns_listen_arg.is_empty() {
@@ -445,6 +461,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("[sys] SIGINT received, shutting down cleanly.");
@@ -457,6 +476,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } => {
                 eprintln!("[sys] SIGTERM received, shutting down cleanly.");
+            }
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                eprintln!("[sys] SIGHUP received, shutting down cleanly.");
+            }
+            _ = async {
+                if let Some(ref mut s) = sigquit {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                eprintln!("[sys] SIGQUIT received, shutting down cleanly.");
             }
         }
         // Always clean up transparent proxy iptables chain on exit so traffic is never stranded
