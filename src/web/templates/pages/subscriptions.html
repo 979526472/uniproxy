@@ -48,6 +48,18 @@
           <option value="skip">跳过（保留已有同名节点）</option>
           <option value="coexist">共存（新节点名称追加时间戳后缀，如 香港家宽2026-12-01_15:11:00）</option>
         </select>
+        <div class="muted" style="font-size:12px;margin-top:4px;">
+          若单次订阅内存在多个同名但不同地址/端口的节点，将自动追加 <code>[地址]</code> 后缀区分，避免互相覆盖。
+        </div>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:500;">
+          <input type="checkbox" id="sub-prune-removed" style="width:auto;">
+          <span>自动清理本订阅已下线节点</span>
+        </label>
+        <div class="muted" style="font-size:12px;margin-top:2px;">
+          开启后，每次更新成功时自动移除本订阅不再包含的旧节点（适合动态轮换 IP 池订阅；不影响其他订阅与静态组合快照）。
+        </div>
       </div>
       <div class="field">
         <label>自动更新策略</label>

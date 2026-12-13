@@ -116,7 +116,7 @@ function renderSubscriptions(s) {
               <td class="td-ellipsis" title="${esc(sub.name)}" style="max-width:160px;font-weight:600;">${esc(sub.name)}</td>
               <td>${stBadge}${renderSubTraffic(sub, true)}</td>
               <td class="td-ellipsis mono muted" title="${esc(sub.url)}" style="max-width:240px;font-size:12px;">${esc(sub.url)}</td>
-              <td style="font-size:12px;">${dupLabel(sub.dup_strategy)} · ${subSchedLabel(sub)}</td>
+              <td style="font-size:12px;">${dupLabel(sub.dup_strategy)}${sub.prune_removed ? ' · 清理下线' : ''} · ${subSchedLabel(sub)}</td>
               <td class="td-num muted" style="font-size:12px;">
                 ${fmtUnix(sub.last_updated_unix)}
                 ${sub.last_error ? `<div class="err-text" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(sub.last_error)}">${esc(sub.last_error)}</div>` : ''}
@@ -152,7 +152,7 @@ function renderSubscriptions(s) {
       <div class="item-url" title="${esc(sub.url)}">${esc(sub.url)}</div>
       ${renderSubTraffic(sub, false)}
       <div class="item-meta">
-        重名策略: <b>${dupLabel(sub.dup_strategy)}</b> · 自动更新: <b>${subSchedLabel(sub)}</b><br>
+        重名策略: <b>${dupLabel(sub.dup_strategy)}</b>${sub.prune_removed ? ' · <b>自动清理下线</b>' : ''} · 自动更新: <b>${subSchedLabel(sub)}</b><br>
         上次更新: ${fmtUnix(sub.last_updated_unix)}
         ${sub.last_error ? `<div class="err-text" style="margin-top:4px;word-break:break-word;">${esc(sub.last_error)}</div>` : ''}
       </div>
@@ -181,6 +181,7 @@ function openSubModal(id) {
   document.getElementById('sub-name').value = sub ? sub.name : '';
   document.getElementById('sub-url').value = sub ? sub.url : '';
   document.getElementById('sub-dup').value = sub ? sub.dup_strategy : 'overwrite';
+  document.getElementById('sub-prune-removed').checked = Boolean(sub && sub.prune_removed);
   document.getElementById('sub-sched-mode').value = sub ? sub.schedule_mode : 'off';
   if (sub && sub.interval_secs === 3600) {
     document.getElementById('sub-interval-unit').value = 'hour';
@@ -203,6 +204,7 @@ async function saveSub() {
     name: document.getElementById('sub-name').value.trim(),
     url: document.getElementById('sub-url').value.trim(),
     dup_strategy: document.getElementById('sub-dup').value,
+    prune_removed: document.getElementById('sub-prune-removed').checked,
     schedule_mode: document.getElementById('sub-sched-mode').value,
     interval_secs,
     daily_time: document.getElementById('sub-daily-time').value || '04:00'
@@ -234,7 +236,8 @@ async function updateSubNow(id, btn) {
   try {
     const r = await api('/api/subscriptions/update', {method:'POST', body: JSON.stringify({id})});
     const sm = r.summary;
-    toast(`更新完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+    const removedPart = sm.removed > 0 ? `，清理下线 ${sm.removed}` : '';
+    toast(`更新完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}${removedPart}`);
     refreshStatus();
   } catch (e) {
     toast(e.message, 'err');

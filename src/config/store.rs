@@ -273,6 +273,7 @@ mod tests {
                     name: "WithInfo".into(),
                     url: "https://example.com/sub1".into(),
                     dup_strategy: "overwrite".into(),
+                    prune_removed: true,
                     schedule_mode: "off".into(),
                     interval_secs: 86400,
                     daily_time: "04:00".into(),
@@ -292,6 +293,7 @@ mod tests {
                     name: "NoInfo".into(),
                     url: "https://example.com/sub2".into(),
                     dup_strategy: "overwrite".into(),
+                    prune_removed: false,
                     schedule_mode: "off".into(),
                     interval_secs: 86400,
                     daily_time: "04:00".into(),
@@ -322,6 +324,8 @@ mod tests {
                 expire: 1800000000,
             })
         );
+        assert!(loaded.subscriptions[0].prune_removed);
+        assert!(!loaded.subscriptions[1].prune_removed);
         assert_eq!(loaded.subscriptions[1].userinfo, None);
 
         // Legacy state.json without userinfo field deserializes cleanly
@@ -340,6 +344,7 @@ mod tests {
         let legacy_loaded = load_saved_state(&path).unwrap();
         assert_eq!(legacy_loaded.subscriptions.len(), 1);
         assert_eq!(legacy_loaded.subscriptions[0].userinfo, None);
+        assert!(!legacy_loaded.subscriptions[0].prune_removed);
 
         let _ = fs::remove_file(&path);
     }

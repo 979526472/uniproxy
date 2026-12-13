@@ -483,6 +483,10 @@ pub struct Subscription {
     /// "overwrite" | "skip" | "coexist"
     #[serde(default = "default_dup_strategy")]
     pub dup_strategy: String,
+    /// When true, syncing this subscription prunes stale nodes previously imported
+    /// by this subscription that are no longer present in the latest fetch.
+    #[serde(default)]
+    pub prune_removed: bool,
     /// "off" | "interval" | "daily"
     #[serde(default = "default_sub_schedule_mode")]
     pub schedule_mode: String,

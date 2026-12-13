@@ -10,7 +10,7 @@ use crate::protocol::{
 use crate::routing::{DomainRules, FakeIpPool, IpRules};
 use crate::sys::{get_original_dst_v4, get_original_dst_v6, is_lan_ipv4};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -120,6 +120,7 @@ pub struct ImportSummary {
     pub added: usize,
     pub overwritten: usize,
     pub skipped: usize,
+    pub removed: usize,
     pub new_tags: Vec<String>,
     pub duplicate_tags: Vec<String>,
     pub unsupported_tags: Vec<String>,
@@ -914,25 +915,25 @@ impl AppState {
 
     /// Check or apply batch node import (`mode`: "check" | "overwrite" | "skip" | "coexist").
     pub fn import_nodes(&self, incoming: Vec<ProxyNode>, mode: &str) -> ImportSummary {
+        self.import_nodes_inner(incoming, mode).0
+    }
+
+    fn import_nodes_inner(
+        &self,
+        incoming: Vec<ProxyNode>,
+        mode: &str,
+    ) -> (ImportSummary, HashSet<String>) {
         let mut nodes = self.nodes.write().unwrap();
         let mut new_tags = Vec::new();
         let mut duplicate_tags = Vec::new();
         let mut unsupported_tags = Vec::new();
+        let mut kept_tags = HashSet::new();
         let mut added = 0usize;
         let mut overwritten = 0usize;
         let mut skipped = 0usize;
         let ts_suffix = format_local_timestamp(now_unix_secs());
 
-        let mut deduped: Vec<ProxyNode> = Vec::new();
-        for n in incoming {
-            if mode == "coexist" {
-                deduped.push(n);
-            } else if let Some(pos) = deduped.iter().position(|x| x.tag == n.tag) {
-                deduped[pos] = n;
-            } else {
-                deduped.push(n);
-            }
-        }
+        let deduped = disambiguate_batch_node_tags(incoming, mode);
         let total = deduped.len();
 
         for mut n in deduped {
@@ -943,6 +944,7 @@ impl AppState {
                 duplicate_tags.push(n.tag.clone());
                 if mode == "overwrite" {
                     if let Some(pos) = nodes.iter().position(|x| x.tag == n.tag) {
+                        kept_tags.insert(n.tag.clone());
                         nodes[pos] = n;
                     }
                     overwritten += 1;
@@ -955,15 +957,18 @@ impl AppState {
                         idx += 1;
                     }
                     n.tag = candidate.clone();
-                    new_tags.push(candidate);
+                    new_tags.push(candidate.clone());
+                    kept_tags.insert(candidate);
                     nodes.push(n);
                     added += 1;
                 } else if mode == "skip" {
+                    kept_tags.insert(n.tag.clone());
                     skipped += 1;
                 }
             } else {
                 new_tags.push(n.tag.clone());
                 if mode == "overwrite" || mode == "skip" || mode == "coexist" {
+                    kept_tags.insert(n.tag.clone());
                     nodes.push(n);
                     added += 1;
                 }
@@ -986,14 +991,46 @@ impl AppState {
             self.reconcile_domain_groups();
         }
 
-        ImportSummary {
-            total,
-            added,
-            overwritten,
-            skipped,
-            new_tags,
-            duplicate_tags,
-            unsupported_tags,
+        (
+            ImportSummary {
+                total,
+                added,
+                overwritten,
+                skipped,
+                removed: 0,
+                new_tags,
+                duplicate_tags,
+                unsupported_tags,
+            },
+            kept_tags,
+        )
+    }
+
+    fn cleanup_removed_node_refs(&self, removed_tags: &[String]) {
+        if removed_tags.is_empty() {
+            return;
+        }
+        let lats = self.latencies_ms.read().unwrap().clone();
+        {
+            let mut og = self.outbound_groups.write().unwrap();
+            for g in og.iter_mut() {
+                // Static groups keep their embedded node snapshots unless auto_prune_deleted is enabled.
+                if g.group_mode == "dynamic" || g.auto_prune_deleted {
+                    g.members.retain(|m| !removed_tags.contains(m));
+                    g.static_nodes.retain(|n| !removed_tags.contains(&n.tag));
+                    if let Some(ref sel) = g.selected {
+                        if removed_tags.contains(sel) {
+                            g.selected = pick_best_member_from_latencies(&g.members, &lats);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut map = self.latencies_ms.write().unwrap();
+            for t in removed_tags {
+                map.remove(t);
+            }
         }
     }
 
@@ -1063,28 +1100,7 @@ impl AppState {
             tags
         };
         if !removed_tags.is_empty() {
-            let lats = self.latencies_ms.read().unwrap().clone();
-            {
-                let mut og = self.outbound_groups.write().unwrap();
-                for g in og.iter_mut() {
-                    // Static groups keep their embedded node snapshots unless auto_prune_deleted is enabled.
-                    if g.group_mode == "dynamic" || g.auto_prune_deleted {
-                        g.members.retain(|m| !removed_tags.contains(m));
-                        g.static_nodes.retain(|n| !removed_tags.contains(&n.tag));
-                        if let Some(ref sel) = g.selected {
-                            if removed_tags.contains(sel) {
-                                g.selected = pick_best_member_from_latencies(&g.members, &lats);
-                            }
-                        }
-                    }
-                }
-            }
-            {
-                let mut map = self.latencies_ms.write().unwrap();
-                for t in &removed_tags {
-                    map.remove(t);
-                }
-            }
+            self.cleanup_removed_node_refs(&removed_tags);
             self.reconcile_domain_groups();
         }
         true
@@ -1096,11 +1112,11 @@ impl AppState {
         result: Result<Vec<ProxyNode>, String>,
         userinfo: Option<SubscriptionUserInfo>,
     ) -> Result<ImportSummary, String> {
-        let (strategy, exists) = {
+        let (strategy, prune_removed, exists) = {
             let subs = self.subscriptions.read().unwrap();
             match subs.iter().find(|s| s.id == sub_id) {
-                Some(s) => (s.dup_strategy.clone(), true),
-                None => (String::new(), false),
+                Some(s) => (s.dup_strategy.clone(), s.prune_removed, true),
+                None => (String::new(), false, false),
             }
         };
         if !exists {
@@ -1109,11 +1125,41 @@ impl AppState {
         let now = now_unix_secs();
         match result {
             Ok(mut nodes) => {
-                let count = nodes.len();
                 for n in nodes.iter_mut() {
                     n.source_sub = Some(sub_id.to_string());
                 }
-                let summary = self.import_nodes(nodes, &strategy);
+                let (mut summary, kept_tags) = self.import_nodes_inner(nodes, &strategy);
+                if prune_removed && !kept_tags.is_empty() {
+                    let removed_tags: Vec<String> = {
+                        let mut all_nodes = self.nodes.write().unwrap();
+                        let mut removed = Vec::new();
+                        all_nodes.retain(|n| {
+                            if n.source_sub.as_deref() == Some(sub_id)
+                                && !kept_tags.contains(&n.tag)
+                            {
+                                removed.push(n.tag.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !removed.is_empty() {
+                            let mut active = self.active_node_tag.write().unwrap();
+                            if removed.iter().any(|t| t == &*active) {
+                                *active = all_nodes
+                                    .iter()
+                                    .find(|n| n.supported)
+                                    .map(|n| n.tag.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        removed
+                    };
+                    if !removed_tags.is_empty() {
+                        summary.removed = removed_tags.len();
+                        self.cleanup_removed_node_refs(&removed_tags);
+                    }
+                }
                 // Ensure refresh_dynamic_groups runs with specific sub_id too
                 self.refresh_dynamic_groups(Some(sub_id));
                 self.reconcile_domain_groups();
@@ -1123,7 +1169,7 @@ impl AppState {
                         s.last_updated_unix = now;
                         s.last_status = "ok".to_string();
                         s.last_error.clear();
-                        s.node_count = count;
+                        s.node_count = summary.total;
                         s.userinfo = userinfo;
                     }
                 }
@@ -1728,6 +1774,131 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
         crate::protocol::openvpn::close_idle_unreferenced_tunnels(&keep_ovpn).await;
         crate::protocol::hy2::close_idle_connections().await;
     }
+}
+
+fn format_endpoint_label(server: &str, port: u16, include_port: bool) -> String {
+    let srv = server.trim();
+    if !include_port {
+        return srv.to_string();
+    }
+    if srv.contains(':') && !srv.starts_with('[') {
+        format!("[{}]:{}", srv, port)
+    } else {
+        format!("{}:{}", srv, port)
+    }
+}
+
+/// Disambiguate duplicate node tags within a single import/subscription batch.
+///
+/// - Tags that appear only once in `incoming` keep their original name untouched.
+/// - For tags that appear multiple times:
+///   - In non-`coexist` modes, exact duplicate definitions (same `to_singbox_json()`) are
+///     deduplicated first (keeping the later occurrence). If only one distinct node remains,
+///     it keeps the original tag.
+///   - Remaining duplicate-tag nodes are given deterministic endpoint-based suffixes:
+///     `"<tag> [<server>]"` when all servers in the group are distinct, or
+///     `"<tag> [<server>:<port>]"` when multiple nodes share a server.
+///     If collisions still occur (same server & port, empty server, or colliding with an
+///     unrelated tag in the same batch), a sequential ` #<n>` suffix is appended.
+pub fn disambiguate_batch_node_tags(incoming: Vec<ProxyNode>, mode: &str) -> Vec<ProxyNode> {
+    let mut tag_counts: HashMap<String, usize> = HashMap::with_capacity(incoming.len());
+    for n in &incoming {
+        *tag_counts.entry(n.tag.clone()).or_insert(0) += 1;
+    }
+    if tag_counts.values().all(|&c| c <= 1) {
+        return incoming;
+    }
+
+    // Step 1: In non-coexist modes, collapse exact duplicate node definitions (same tag + same JSON)
+    // while keeping the latest occurrence in place.
+    let mut collapsed: Vec<ProxyNode> = if mode == "coexist" {
+        incoming
+    } else {
+        let mut out: Vec<ProxyNode> = Vec::with_capacity(incoming.len());
+        let mut exact_pos: HashMap<(String, String), usize> = HashMap::new();
+        for n in incoming {
+            if tag_counts.get(&n.tag).copied().unwrap_or(0) > 1 {
+                let sig = n.to_singbox_json().to_string();
+                let key = (n.tag.clone(), sig);
+                if let Some(&pos) = exact_pos.get(&key) {
+                    out[pos] = n;
+                    continue;
+                }
+                exact_pos.insert(key, out.len());
+            }
+            out.push(n);
+        }
+        out
+    };
+
+    // Step 2: Recompute duplicate groups after exact-duplicate collapsing.
+    let mut group_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, n) in collapsed.iter().enumerate() {
+        group_indices.entry(n.tag.clone()).or_default().push(idx);
+    }
+
+    // Reserve all tags that are already unique within this batch so disambiguated tags
+    // can never collide with them.
+    let mut used_tags: HashSet<String> = HashSet::with_capacity(collapsed.len());
+    for (tag, indices) in &group_indices {
+        if indices.len() == 1 {
+            used_tags.insert(tag.clone());
+        }
+    }
+
+    // Determine per-group whether port should be included (when servers repeat within the group).
+    let mut group_include_port: HashMap<String, bool> = HashMap::new();
+    for (tag, indices) in &group_indices {
+        if indices.len() > 1 {
+            let mut seen_servers: HashSet<String> = HashSet::with_capacity(indices.len());
+            let mut has_dup_server = false;
+            for &i in indices {
+                let srv = collapsed[i].server.trim().to_ascii_lowercase();
+                if !srv.is_empty() && !seen_servers.insert(srv) {
+                    has_dup_server = true;
+                    break;
+                }
+            }
+            group_include_port.insert(tag.clone(), has_dup_server);
+        }
+    }
+
+    // Step 3: Assign deterministic, unique tags in original order.
+    let mut fallback_seq: HashMap<String, usize> = HashMap::new();
+    for n in collapsed.iter_mut() {
+        let count = group_indices.get(&n.tag).map(|v| v.len()).unwrap_or(0);
+        if count <= 1 {
+            continue;
+        }
+        let base_tag = n.tag.clone();
+        let include_port = group_include_port.get(&base_tag).copied().unwrap_or(false);
+        let srv = n.server.trim();
+        let base_candidate = if !srv.is_empty() {
+            let ep = format_endpoint_label(srv, n.server_port, include_port);
+            format!("{} [{}]", base_tag, ep)
+        } else {
+            let seq = fallback_seq.entry(base_tag.clone()).or_insert(0);
+            *seq += 1;
+            format!("{} #{}", base_tag, *seq)
+        };
+
+        let mut candidate = base_candidate.clone();
+        if used_tags.contains(&candidate) {
+            let mut suffix = 2usize;
+            loop {
+                let next = format!("{} #{}", base_candidate, suffix);
+                if !used_tags.contains(&next) {
+                    candidate = next;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        used_tags.insert(candidate.clone());
+        n.tag = candidate;
+    }
+
+    collapsed
 }
 
 pub fn is_subscription_due(sub: &Subscription, now_unix: u64) -> bool {
@@ -2780,6 +2951,7 @@ mod tests {
             name: "测试订阅".into(),
             url: "https://example.com/sub".into(),
             dup_strategy: "overwrite".into(),
+            prune_removed: false,
             schedule_mode: "off".into(),
             interval_secs: 86400,
             daily_time: "04:00".into(),
@@ -2888,6 +3060,7 @@ mod tests {
             name: "机场".into(),
             url: "https://example.com/sub1".into(),
             dup_strategy: "overwrite".into(),
+            prune_removed: false,
             schedule_mode: "off".into(),
             interval_secs: 86400,
             daily_time: "04:00".into(),
@@ -3821,5 +3994,321 @@ mod tests {
         drop(client);
         let (up_bytes, _down_bytes) = relay_task.await.unwrap();
         assert_eq!(up_bytes, 24);
+    }
+
+    fn dummy_node_ep(tag: &str, server: &str, port: u16) -> ProxyNode {
+        let mut n = dummy_node(tag);
+        n.server = server.to_string();
+        n.server_port = port;
+        n
+    }
+
+    #[test]
+    fn test_disambiguate_batch_node_tags_all_cases() {
+        // 1. Unique tags are untouched
+        let unique = vec![
+            dummy_node_ep("HK-1", "198.51.100.1", 443),
+            dummy_node_ep("JP-1", "198.51.100.2", 443),
+        ];
+        let out = disambiguate_batch_node_tags(unique, "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec!["HK-1", "JP-1"]
+        );
+
+        // 2. Same tag with different IPs -> append [server]
+        let diff_ips = vec![
+            dummy_node_ep("SIN-SG", "198.51.100.1", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.3", 443),
+            dummy_node_ep("UNIQUE-US", "198.51.100.99", 443),
+        ];
+        let out = disambiguate_batch_node_tags(diff_ips, "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec![
+                "SIN-SG [198.51.100.1]",
+                "SIN-SG [198.51.100.2]",
+                "SIN-SG [198.51.100.3]",
+                "UNIQUE-US",
+            ]
+        );
+
+        // 3. Same tag + same server (IPv4 & IPv6) with different ports -> append [server:port]
+        let diff_ports = vec![
+            dummy_node_ep("RELAY", "198.51.100.10", 443),
+            dummy_node_ep("RELAY", "198.51.100.10", 8443),
+            dummy_node_ep("RELAY", "2001:db8::1", 443),
+        ];
+        let out = disambiguate_batch_node_tags(diff_ports, "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec![
+                "RELAY [198.51.100.10:443]",
+                "RELAY [198.51.100.10:8443]",
+                "RELAY [[2001:db8::1]:443]",
+            ]
+        );
+
+        // 4. Same tag + same server + same port but different config -> append #2
+        let mut n_a = dummy_node_ep("CDN", "198.51.100.20", 443);
+        n_a.protocol = "vless".into();
+        n_a.ws_enabled = true;
+        n_a.ws_path = "/a".into();
+        let mut n_b = dummy_node_ep("CDN", "198.51.100.20", 443);
+        n_b.protocol = "vless".into();
+        n_b.ws_enabled = true;
+        n_b.ws_path = "/b".into();
+        let out = disambiguate_batch_node_tags(vec![n_a, n_b], "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec!["CDN [198.51.100.20:443]", "CDN [198.51.100.20:443] #2"]
+        );
+
+        // 5. Exact duplicate entries in non-coexist mode collapse to one and keep original tag
+        let exact_dups = vec![
+            dummy_node_ep("DUP", "198.51.100.30", 443),
+            dummy_node_ep("DUP", "198.51.100.30", 443),
+        ];
+        let out = disambiguate_batch_node_tags(exact_dups, "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec!["DUP"]
+        );
+
+        // 6. Disambiguated tag colliding with an unrelated unique tag in the same batch -> #2
+        let collision = vec![
+            dummy_node_ep("SIN-SG [198.51.100.1]", "198.51.100.99", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.1", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+        ];
+        let out = disambiguate_batch_node_tags(collision, "overwrite");
+        assert_eq!(
+            out.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(),
+            vec![
+                "SIN-SG [198.51.100.1]",
+                "SIN-SG [198.51.100.1] #2",
+                "SIN-SG [198.51.100.2]",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_subscription_duplicate_names_different_ips_idempotent_overwrite() {
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+        let sub = crate::config::Subscription {
+            id: "sub_sg".into(),
+            name: "SG Pool".into(),
+            url: "https://example.com/sub".into(),
+            dup_strategy: "overwrite".into(),
+            prune_removed: false,
+            schedule_mode: "off".into(),
+            interval_secs: 86400,
+            daily_time: "04:00".into(),
+            last_updated_unix: 0,
+            last_status: String::new(),
+            last_error: String::new(),
+            node_count: 0,
+            userinfo: None,
+        };
+        st.upsert_subscription(sub);
+
+        let batch1 = vec![
+            dummy_node_ep("SIN-SG", "198.51.100.1", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.3", 443),
+        ];
+        let sm1 = st
+            .apply_subscription_result("sub_sg", Ok(batch1), None)
+            .unwrap();
+        assert_eq!(sm1.total, 3);
+        assert_eq!(sm1.added, 3);
+        assert_eq!(sm1.overwritten, 0);
+        assert_eq!(sm1.removed, 0);
+        assert_eq!(st.get_subscriptions()[0].node_count, 3);
+        assert_eq!(st.nodes.read().unwrap().len(), 3);
+
+        // Re-sync in shuffled order: tags stay stable and overwrite in place without bloat
+        let batch2 = vec![
+            dummy_node_ep("SIN-SG", "198.51.100.3", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.1", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+        ];
+        let sm2 = st
+            .apply_subscription_result("sub_sg", Ok(batch2), None)
+            .unwrap();
+        assert_eq!(sm2.total, 3);
+        assert_eq!(sm2.added, 0);
+        assert_eq!(sm2.overwritten, 3);
+        assert_eq!(sm2.removed, 0);
+        assert_eq!(st.nodes.read().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_subscription_prune_removed_nodes_and_safe_fallback() {
+        let manual = dummy_node_ep("MANUAL-US", "198.51.100.200", 443);
+        let mut other_sub_node = dummy_node_ep("OTHER-JP", "198.51.100.201", 443);
+        other_sub_node.source_sub = Some("sub_other".into());
+
+        let rules = Arc::new(DomainRules::new(vec![]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        let st = AppState::new(
+            vec![manual, other_sub_node],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        );
+
+        let sub = crate::config::Subscription {
+            id: "sub_dyn".into(),
+            name: "Rotating Pool".into(),
+            url: "https://example.com/rotating".into(),
+            dup_strategy: "overwrite".into(),
+            prune_removed: true,
+            schedule_mode: "off".into(),
+            interval_secs: 86400,
+            daily_time: "04:00".into(),
+            last_updated_unix: 0,
+            last_status: String::new(),
+            last_error: String::new(),
+            node_count: 0,
+            userinfo: None,
+        };
+        st.upsert_subscription(sub);
+
+        // Initial sync: 3 IPs
+        let batch1 = vec![
+            dummy_node_ep("SIN-SG", "198.51.100.1", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.3", 443),
+        ];
+        let sm1 = st
+            .apply_subscription_result("sub_dyn", Ok(batch1), None)
+            .unwrap();
+        assert_eq!(sm1.added, 3);
+        assert_eq!(sm1.removed, 0);
+
+        // Set active node to one that will be pruned, and configure both dynamic & static groups
+        *st.active_node_tag.write().unwrap() = "SIN-SG [198.51.100.1]".into();
+        st.set_outbound_groups(vec![
+            OutboundGroup {
+                name: "动态新加坡".into(),
+                members: vec![],
+                group_mode: "dynamic".into(),
+                static_nodes: vec![],
+                auto_prune_deleted: false,
+                dyn_sub_id: "sub_dyn".into(),
+                dyn_name_keyword: "sin-sg".into(),
+                dyn_host_keyword: String::new(),
+                dyn_update_trigger: "any_sub".into(),
+                dyn_trigger_sub_id: String::new(),
+                speedtest_target: String::new(),
+                schedule_mode: "interval".into(),
+                interval_secs: 3600,
+                daily_time: "04:00".into(),
+                selected: None,
+                last_tested_unix: 0,
+            },
+            OutboundGroup {
+                name: "静态保留".into(),
+                members: vec!["SIN-SG [198.51.100.1]".into()],
+                group_mode: "static".into(),
+                static_nodes: vec![],
+                auto_prune_deleted: false,
+                dyn_sub_id: String::new(),
+                dyn_name_keyword: String::new(),
+                dyn_host_keyword: String::new(),
+                dyn_update_trigger: "any_sub".into(),
+                dyn_trigger_sub_id: String::new(),
+                speedtest_target: String::new(),
+                schedule_mode: "interval".into(),
+                interval_secs: 3600,
+                daily_time: "04:00".into(),
+                selected: Some("SIN-SG [198.51.100.1]".into()),
+                last_tested_unix: 0,
+            },
+        ]);
+
+        // Second sync rotates IPs: .1 and .3 are removed, .2 stays, .4 is added
+        let batch2 = vec![
+            dummy_node_ep("SIN-SG", "198.51.100.2", 443),
+            dummy_node_ep("SIN-SG", "198.51.100.4", 443),
+        ];
+        let sm2 = st
+            .apply_subscription_result("sub_dyn", Ok(batch2), None)
+            .unwrap();
+        assert_eq!(sm2.added, 1);
+        assert_eq!(sm2.overwritten, 1);
+        assert_eq!(sm2.removed, 2);
+        assert_eq!(st.get_subscriptions()[0].node_count, 2);
+
+        let tags: Vec<String> = st
+            .nodes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|n| n.tag.clone())
+            .collect();
+        assert!(tags.contains(&"MANUAL-US".to_string()));
+        assert!(tags.contains(&"OTHER-JP".to_string()));
+        assert!(tags.contains(&"SIN-SG [198.51.100.2]".to_string()));
+        assert!(tags.contains(&"SIN-SG [198.51.100.4]".to_string()));
+        assert!(!tags.contains(&"SIN-SG [198.51.100.1]".to_string()));
+        assert!(!tags.contains(&"SIN-SG [198.51.100.3]".to_string()));
+
+        // Active node switched away from pruned node
+        assert_ne!(*st.active_node_tag.read().unwrap(), "SIN-SG [198.51.100.1]");
+
+        // Dynamic group reflects only current sub_dyn nodes
+        let dyn_g = st
+            .outbound_groups
+            .read()
+            .unwrap()
+            .iter()
+            .find(|g| g.name == "动态新加坡")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            dyn_g.members,
+            vec![
+                "SIN-SG [198.51.100.2]".to_string(),
+                "SIN-SG [198.51.100.4]".to_string(),
+            ]
+        );
+
+        // Static group without auto_prune_deleted still resolves its embedded snapshot
+        assert_eq!(
+            st.resolve_outbound_group_node("静态保留").map(|n| n.tag),
+            Some("SIN-SG [198.51.100.1]".to_string())
+        );
+
+        // Failed fetch must NEVER prune existing nodes
+        assert!(st
+            .apply_subscription_result("sub_dyn", Err("network error".into()), None)
+            .is_err());
+        assert_eq!(st.nodes.read().unwrap().len(), 4);
     }
 }
