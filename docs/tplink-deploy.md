@@ -49,9 +49,12 @@ ssh -T -p 22 root@192.168.120.1 \
 ```bash
 ssh -p 22 root@192.168.120.1 '
   cd /Plugin/uniproxy &&
-  tar -xzf /tmp/uniproxy-tplink-aarch64.tar.gz &&
+  busybox tar -xzf /tmp/uniproxy-tplink-aarch64.tar.gz &&
   rm -f /tmp/uniproxy-tplink-aarch64.tar.gz &&
   chmod +x uniproxy uniproxy.sh devices/*.sh &&
+  for f in uniproxy.sh devices/*.sh; do
+    [ "$(awk "/\r/{c++} END{print c+0}" "$f")" = "0" ] || { echo "CRLF: $f"; exit 1; }
+  done &&
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -c SHA256SUMS;
   else
@@ -59,6 +62,8 @@ ssh -p 22 root@192.168.120.1 '
   fi &&
   ls -l'
 ```
+
+> 路由器上 `tar` 不一定在 PATH，使用 `busybox tar`。如果 CRLF 检查失败，用 `tr -d '\r'` 转换 `uniproxy.sh` 和 `devices/*.sh` 后重试。
 
 预期文件：
 
@@ -238,7 +243,7 @@ ssh -T -p 22 root@192.168.120.1 \
 
 ssh -p 22 root@192.168.120.1 '
   mkdir -p /tmp/uniproxy-new &&
-  tar -xzf /tmp/uniproxy-tplink-aarch64.tar.gz -C /tmp/uniproxy-new &&
+  busybox tar -xzf /tmp/uniproxy-tplink-aarch64.tar.gz -C /tmp/uniproxy-new &&
   /Plugin/uniproxy/uniproxy.sh stop &&
   cp /tmp/uniproxy-new/uniproxy /Plugin/uniproxy/uniproxy.new &&
   chmod +x /Plugin/uniproxy/uniproxy.new &&
