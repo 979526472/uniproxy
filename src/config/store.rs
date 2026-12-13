@@ -136,7 +136,7 @@ pub fn load_singbox_config_or_empty<P: AsRef<Path>>(path: P) -> Result<LoadedCon
 #[cfg(test)]
 mod tests {
     use super::super::model::{
-        normalize_outbound_group, parse_uuid, parse_ws_early_data, OutboundGroup,
+        normalize_outbound_group, parse_uuid, parse_ws_early_data, FailoverConfig, OutboundGroup,
         DEFAULT_URLTEST_DAILY_TIME, MIN_URLTEST_INTERVAL_SECS,
     };
     use super::*;
@@ -197,6 +197,7 @@ mod tests {
             daily_time: "25:99".into(),
             selected: Some("C".into()),
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         });
         assert_eq!(g.name, "香港优选");
         assert_eq!(g.members, vec!["A", "B"]);

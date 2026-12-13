@@ -63,6 +63,9 @@ UniProxy **不限定安装目录**，可部署在任意可读写的持久化目�
 | `openwrt` | OpenWrt 通用设备 | `/etc/uniproxy` | `/etc/init.d/uniproxy`（或 `/etc/rc.local`） |
 | `sr7410` | 中兴问天 BE7200 Pro+ (`ZXSLC SR7410`) | `/Plugin/uniproxy` | `/Plugin/dlspeed_rt/dlspeed_monitor.sh` |
 | `sr6211` | 中兴 AX5400 Pro+ (`SR6211`) | `/status/uniproxy` | `/owdptsplugin/bin/owdpts/start.sh` |
+| `tplink` | TP-LINK 路由器（`br-lan` 架构） | `/Plugin/uniproxy` | `/etc/init.d/uniproxy` + `/etc/rc.d/S99uniproxy` |
+
+> TP-LINK 设备的初次部署、从旧版 `zxproxy` 迁移、升级和卸载见 [TP-Link 部署文档](docs/tplink-deploy.md)。
 
 > 其他架构匹配的 Linux 路由器原则上也可直接运行，仅暂未内置对应开机自启脚本，欢迎自行验证并提交 PR。
 

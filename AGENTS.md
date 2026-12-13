@@ -98,3 +98,11 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 - 增加或修改 iptables 链时，确保 `sys::disable_tproxy` 与 `scripts/uniproxy.sh`、`scripts/devices/*.sh` 的清理逻辑保持一致；进程异常退出或 watchdog 退出时必须恢复原厂 DNS/FFE/直连状态。
 - 普通开发机不要直接执行路由器设备脚本（`scripts/devices/*.sh`）。特定设备脚本依赖对应固件的固定路径（如 `/Plugin/uniproxy`、`/status/uniproxy`、`/etc/init.d` 等）。
 - 修改透明代理配置或 CIDR 路由时，同时核对 IPv4 和 IPv6 两套行为。
+
+## TP-LINK 设备适配
+
+- 设备脚本：`scripts/devices/tplink.sh`，负责 `/etc/init.d/uniproxy` 与 `/etc/rc.d/S99uniproxy` 自启。
+- 安装目录：`/Plugin/uniproxy`；LAN 接口：`br-lan`。
+- 自启会等待 `br-lan` 拿到 IPv4 后延迟 20 秒，避开 Wi-Fi/5G CAC 初始化窗口。
+- 构建与打包：`build-tplink.sh`，产物为 `uniproxy-tplink-aarch64.tar.gz`。
+- 部署、升级、卸载和从旧 `zxproxy` 迁移见 `docs/tplink-deploy.md`。

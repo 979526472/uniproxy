@@ -1,6 +1,57 @@
 let OG_VIEW_MODE = getViewMode('uniproxy_og_view');
 let OG_PAGE = 1;
 let OG_PAGE_SIZE = getPageSize('uniproxy_og_page_size', 20);
+let OG_PRIORITY_ORDER = [];
+
+function failoverBadge(g) {
+  const mode = (g.failover && g.failover.mode) || 'off';
+  if (mode === 'latency') return '<span class="badge pri">延迟切换</span>';
+  if (mode === 'priority') return '<span class="badge pri">主备顺序</span>';
+  if (mode === 'manual') return '<span class="badge pri">手动固定</span>';
+  return '';
+}
+
+function onOgFailoverChange() {
+  const mode = document.getElementById('og-failover-mode').value;
+  const isStatic = document.getElementById('og-mode').value === 'static';
+  document.getElementById('og-failover-tolerance-box').style.display = mode === 'latency' ? 'flex' : 'none';
+  document.getElementById('og-failover-manual-box').style.display = mode === 'manual' ? 'flex' : 'none';
+  document.getElementById('og-failover-priority-box').style.display =
+    (mode === 'priority' && isStatic) ? 'flex' : 'none';
+  if (mode === 'priority') refreshOgPriorityOrder();
+}
+
+function renderOgPriorityOrder() {
+  const box = document.getElementById('og-priority-order');
+  if (!box) return;
+  const checked = new Set(Array.from(document.querySelectorAll('.og-member-cb:checked')).map(c => c.value));
+  OG_PRIORITY_ORDER = OG_PRIORITY_ORDER.filter(t => checked.has(t));
+  checked.forEach(t => { if (!OG_PRIORITY_ORDER.includes(t)) OG_PRIORITY_ORDER.push(t); });
+  if (!OG_PRIORITY_ORDER.length) {
+    box.innerHTML = '<span class="muted">先勾选成员节点，再用 ↑/↓ 调整优先级。</span>';
+    return;
+  }
+  box.innerHTML = OG_PRIORITY_ORDER.map((tag, i) => `
+    <div class="og-priority-item" data-tag="${esc(tag)}" style="display:flex;align-items:center;gap:6px;padding:2px 0;">
+      <span class="td-ellipsis" style="flex:1;min-width:0;" title="${esc(tag)}">${i + 1}. ${esc(tag)}</span>
+      <button type="button" class="sm sec" onclick="moveOgPriority('${esc(tag)}',-1)" ${i === 0 ? 'disabled' : ''}>↑</button>
+      <button type="button" class="sm sec" onclick="moveOgPriority('${esc(tag)}',1)" ${i === OG_PRIORITY_ORDER.length - 1 ? 'disabled' : ''}>↓</button>
+    </div>`).join('');
+}
+
+function refreshOgPriorityOrder() {
+  renderOgPriorityOrder();
+}
+
+function moveOgPriority(tag, delta) {
+  const i = OG_PRIORITY_ORDER.indexOf(tag);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= OG_PRIORITY_ORDER.length) return;
+  const tmp = OG_PRIORITY_ORDER[i];
+  OG_PRIORITY_ORDER[i] = OG_PRIORITY_ORDER[j];
+  OG_PRIORITY_ORDER[j] = tmp;
+  renderOgPriorityOrder();
+}
 
 function setOgViewMode(mode) {
   OG_VIEW_MODE = saveViewMode('uniproxy_og_view', mode);
@@ -52,7 +103,8 @@ function renderOutboundGroups(s) {
             const modeBadge = isDyn ? '<span class="badge pri">动态组合</span>' : '<span class="badge">静态组合</span>';
             const deletedCnt = !isDyn ? (g.members || []).filter(m => !globalTags.has(m)).length : 0;
             const extraBadges = (!isDyn && g.auto_prune_deleted ? '<span class="badge">自动清理</span>' : '')
-              + (deletedCnt > 0 ? `<span class="badge warn">含 ${deletedCnt} 个已删快照</span>` : '');
+              + (deletedCnt > 0 ? `<span class="badge warn">含 ${deletedCnt} 个已删快照</span>` : '')
+              + failoverBadge(g);
             const desc = isDyn
               ? `匹配: ${g.dyn_sub_id ? '订阅[' + esc(subNameById(g.dyn_sub_id)) + '] ' : ''}${g.dyn_name_keyword ? '名称[' + esc(g.dyn_name_keyword) + '] ' : ''}${g.dyn_host_keyword ? 'Host[' + esc(g.dyn_host_keyword) + ']' : ''}`
               : `包含 ${g.members.length} 个独立快照节点`;
@@ -89,7 +141,8 @@ function renderOutboundGroups(s) {
       ? (g.members || []).filter(m => !globalTags.has(m)).length
       : 0;
     const extraBadges = (!isDyn && g.auto_prune_deleted ? '<span class="badge">自动清理</span>' : '')
-      + (deletedCnt > 0 ? `<span class="badge warn">含 ${deletedCnt} 个已删快照</span>` : '');
+      + (deletedCnt > 0 ? `<span class="badge warn">含 ${deletedCnt} 个已删快照</span>` : '')
+      + failoverBadge(g);
     const desc = isDyn
       ? `匹配: ${g.dyn_sub_id ? '订阅[' + esc(subNameById(g.dyn_sub_id)) + '] ' : ''}${g.dyn_name_keyword ? '名称[' + esc(g.dyn_name_keyword) + '] ' : ''}${g.dyn_host_keyword ? 'Host[' + esc(g.dyn_host_keyword) + ']' : ''}`
       : `包含 ${g.members.length} 个独立快照节点`;
@@ -122,6 +175,11 @@ function onOgModeChange() {
   const m = document.getElementById('og-mode').value;
   document.getElementById('og-static-box').style.display = m === 'static' ? 'flex' : 'none';
   document.getElementById('og-dynamic-box').style.display = m === 'dynamic' ? 'flex' : 'none';
+  if (m === 'dynamic') {
+    const foMode = document.getElementById('og-failover-mode');
+    if (foMode.value === 'priority') foMode.value = 'latency';
+  }
+  onOgFailoverChange();
   if (m === 'dynamic') previewDynNodes();
 }
 function onOgDynTriggerChange() {
@@ -183,12 +241,31 @@ function openOgModal(name) {
   document.getElementById('og-interval').value = og ? (og.interval_secs || 3600) : 3600;
   document.getElementById('og-daily').value = og ? (og.daily_time || '04:00') : '04:00';
 
+  const fo = (og && og.failover) ? og.failover : {};
+  const foMode = fo.mode || 'off';
+  document.getElementById('og-failover-mode').value = foMode;
+  const foTolerance = (foMode === 'off' && !fo.tolerance_ms) ? 150 : (fo.tolerance_ms || 0);
+  const foRetry = (foMode === 'off' && !fo.retry_max) ? 1 : (fo.retry_max || 0);
+  document.getElementById('og-failover-tolerance').value = foTolerance;
+  document.getElementById('og-failover-retry').value = String(foRetry);
+  document.getElementById('og-failover-policy').value = fo.all_dead_policy || 'fail-closed';
+  document.getElementById('og-failover-auto-recover').checked = !!fo.manual_auto_recover;
+  const manualTags = [];
+  (og ? (og.members || []) : []).forEach(t => { if (!manualTags.includes(t)) manualTags.push(t); });
+  (STATE.nodes || []).filter(n => n.supported).forEach(n => {
+    if (!manualTags.includes(n.tag)) manualTags.push(n.tag);
+  });
+  document.getElementById('og-failover-manual').innerHTML =
+    '<option value="">跟随自动兜底</option>' +
+    manualTags.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+  document.getElementById('og-failover-manual').value = fo.manual_tag || '';
+
   const selectedSet = new Set(og ? (og.members || []) : []);
   const globalTags = new Set((STATE.nodes || []).map(n => n.tag));
   document.getElementById('og-auto-prune').checked = og ? !!og.auto_prune_deleted : false;
   let itemsHtml = (STATE.nodes || []).filter(n => n.supported).map(n => `
     <label class="check-item">
-      <input type="checkbox" class="og-member-cb" value="${esc(n.tag)}" ${selectedSet.has(n.tag) ? 'checked' : ''}>
+      <input type="checkbox" class="og-member-cb" value="${esc(n.tag)}" onchange="refreshOgPriorityOrder()" ${selectedSet.has(n.tag) ? 'checked' : ''}>
       <span>${esc(n.tag)}</span> <span class="muted" style="font-size:11px;">(${esc(n.server)})</span>
     </label>`).join('');
   let deletedCnt = 0;
@@ -198,7 +275,7 @@ function openOgModal(name) {
         deletedCnt++;
         itemsHtml += `
         <label class="check-item og-deleted-item">
-          <input type="checkbox" class="og-member-cb" value="${esc(m)}" checked>
+          <input type="checkbox" class="og-member-cb" value="${esc(m)}" onchange="refreshOgPriorityOrder()" checked>
           <span>${esc(m)}</span> <span class="badge warn">已从全局删除·保留快照</span>
         </label>`;
       }
@@ -208,9 +285,11 @@ function openOgModal(name) {
   document.getElementById('og-deleted-bar').style.display = deletedCnt > 0 ? 'flex' : 'none';
   document.getElementById('og-static-members').innerHTML = itemsHtml || '<div class="muted">暂无可用节点</div>';
 
+  OG_PRIORITY_ORDER = og ? [...(og.members || [])] : [];
   onOgModeChange();
   onOgDynTriggerChange();
   onOgSchedChange();
+  onOgFailoverChange();
   openModal('modal-og');
 }
 function clearDeletedOgMembers() {
@@ -230,9 +309,17 @@ async function saveOg() {
   if (!name) return toast('请输入组合名称', 'err');
   const group_mode = document.getElementById('og-mode').value;
   const existing = orig ? (STATE.outbound_groups || []).find(x => x.name === orig) : null;
-  const members = group_mode === 'static'
-    ? Array.from(document.querySelectorAll('.og-member-cb:checked')).map(c => c.value)
-    : [];
+  const failoverMode = document.getElementById('og-failover-mode').value;
+  let members = [];
+  if (group_mode === 'static') {
+    const checked = Array.from(document.querySelectorAll('.og-member-cb:checked')).map(c => c.value);
+    const checkedSet = new Set(checked);
+    const baseOrder = failoverMode === 'priority'
+      ? OG_PRIORITY_ORDER
+      : (existing ? (existing.members || []) : []);
+    members = baseOrder.filter(t => checkedSet.has(t));
+    checked.forEach(t => { if (!members.includes(t)) members.push(t); });
+  }
   const nextObj = {
     name,
     members,
@@ -249,7 +336,17 @@ async function saveOg() {
     interval_secs: parseInt(document.getElementById('og-interval').value || '3600', 10),
     daily_time: document.getElementById('og-daily').value || '04:00',
     selected: existing ? existing.selected : null,
-    last_tested_unix: existing ? existing.last_tested_unix : 0
+    last_tested_unix: existing ? existing.last_tested_unix : 0,
+    failover: {
+      mode: failoverMode,
+      tolerance_ms: Math.max(0, Math.min(2000, parseInt(document.getElementById('og-failover-tolerance').value || '0', 10) || 0)),
+      retry_max: failoverMode === 'off'
+        ? 0
+        : Math.max(0, Math.min(2, parseInt(document.getElementById('og-failover-retry').value || '0', 10) || 0)),
+      manual_tag: document.getElementById('og-failover-manual').value || null,
+      all_dead_policy: document.getElementById('og-failover-policy').value,
+      manual_auto_recover: document.getElementById('og-failover-auto-recover').checked
+    }
   };
   const list = [...(STATE.outbound_groups || [])];
   if (orig) {

@@ -7,6 +7,8 @@ pub const DEFAULT_ADMIN_PASSWORD: &str = "admin";
 pub const DEFAULT_URLTEST_INTERVAL_SECS: u64 = 3600;
 pub const MIN_URLTEST_INTERVAL_SECS: u64 = 300;
 pub const DEFAULT_URLTEST_DAILY_TIME: &str = "04:00";
+pub const MAX_FAILOVER_TOLERANCE_MS: u64 = 2000;
+pub const MAX_FAILOVER_RETRY: u8 = 2;
 
 fn default_protocol() -> String {
     "vless".to_string()
@@ -533,6 +535,57 @@ pub fn normalize_subscription(mut s: Subscription) -> Subscription {
     s
 }
 
+fn default_failover_mode() -> String {
+    "off".to_string()
+}
+
+fn default_all_dead_policy() -> String {
+    "fail-closed".to_string()
+}
+
+/// Per-outbound-group failover policy. Defaults preserve legacy behavior (`off`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailoverConfig {
+    /// "off" | "latency" | "priority" | "manual"
+    #[serde(default = "default_failover_mode")]
+    pub mode: String,
+    /// Hysteresis for `latency` mode; a switch requires the current node to be
+    /// slower than the best node by more than this value.
+    #[serde(default)]
+    pub tolerance_ms: u64,
+    /// Extra connection attempts after the primary candidate fails.
+    #[serde(default)]
+    pub retry_max: u8,
+    /// Pinned node for `manual` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_tag: Option<String>,
+    /// "fail-closed" | "direct"
+    #[serde(default = "default_all_dead_policy")]
+    pub all_dead_policy: String,
+    /// In `manual` mode, switch back to the pinned node after it recovers.
+    #[serde(default)]
+    pub manual_auto_recover: bool,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_failover_mode(),
+            tolerance_ms: 0,
+            retry_max: 0,
+            manual_tag: None,
+            all_dead_policy: default_all_dead_policy(),
+            manual_auto_recover: false,
+        }
+    }
+}
+
+impl FailoverConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.mode != "off"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundGroup {
     pub name: String,
@@ -580,6 +633,9 @@ pub struct OutboundGroup {
     /// Last urltest completion Unix timestamp (seconds).
     #[serde(default)]
     pub last_tested_unix: u64,
+    /// Failover / automatic selection policy for this group.
+    #[serde(default)]
+    pub failover: FailoverConfig,
 }
 
 fn parse_keywords(raw: &str) -> Vec<String> {
@@ -690,6 +746,39 @@ pub fn normalize_outbound_group(mut g: OutboundGroup) -> OutboundGroup {
     g.daily_time = match parse_daily_hm(&g.daily_time) {
         Some((h, m)) => format!("{:02}:{:02}", h, m),
         None => DEFAULT_URLTEST_DAILY_TIME.to_string(),
+    };
+    g.failover.mode = match g.failover.mode.trim().to_ascii_lowercase().as_str() {
+        "latency" => "latency".to_string(),
+        "priority" => "priority".to_string(),
+        "manual" => "manual".to_string(),
+        _ => "off".to_string(),
+    };
+    // Priority ordering is only stable for static groups; dynamic member order
+    // follows subscription updates.
+    if g.group_mode == "dynamic" && g.failover.mode == "priority" {
+        g.failover.mode = "latency".to_string();
+    }
+    g.failover.tolerance_ms = g.failover.tolerance_ms.min(MAX_FAILOVER_TOLERANCE_MS);
+    g.failover.retry_max = if g.failover.is_enabled() {
+        g.failover.retry_max.min(MAX_FAILOVER_RETRY)
+    } else {
+        0
+    };
+    g.failover.all_dead_policy = if g.failover.all_dead_policy == "direct" {
+        "direct".to_string()
+    } else {
+        "fail-closed".to_string()
+    };
+    let manual = g
+        .failover
+        .manual_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    g.failover.manual_tag = match manual {
+        Some(tag) if g.members.contains(&tag) => Some(tag),
+        _ => None,
     };
     if let Some(ref sel) = g.selected {
         if !g.members.contains(sel) {
@@ -1430,6 +1519,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: None,
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         };
         assert!(g.matches_dynamic(&node));
 
@@ -1458,6 +1548,40 @@ mod tests {
         let norm = normalize_outbound_group(g);
         assert_eq!(norm.dyn_name_keyword, "");
         assert_eq!(norm.dyn_host_keyword, "");
+    }
+
+    #[test]
+    fn test_failover_config_defaults_and_normalize() {
+        let legacy: OutboundGroup =
+            serde_json::from_str(r#"{"name":"legacy","members":["A","B"]}"#).unwrap();
+        assert_eq!(legacy.failover.mode, "off");
+        assert_eq!(legacy.failover.tolerance_ms, 0);
+        assert_eq!(legacy.failover.retry_max, 0);
+        assert_eq!(legacy.failover.manual_tag, None);
+        assert_eq!(legacy.failover.all_dead_policy, "fail-closed");
+        assert!(!legacy.failover.is_enabled());
+
+        let mut g = legacy;
+        g.failover.mode = "PRIORITY".into();
+        g.failover.tolerance_ms = 99_999;
+        g.failover.retry_max = 9;
+        g.failover.manual_tag = Some("C".into());
+        g.failover.all_dead_policy = "weird".into();
+        let norm = normalize_outbound_group(g);
+        assert_eq!(norm.failover.mode, "priority");
+        assert_eq!(norm.failover.tolerance_ms, MAX_FAILOVER_TOLERANCE_MS);
+        assert_eq!(norm.failover.retry_max, MAX_FAILOVER_RETRY);
+        assert_eq!(norm.failover.manual_tag, None);
+        assert_eq!(norm.failover.all_dead_policy, "fail-closed");
+
+        let mut manual = norm;
+        manual.failover.mode = "manual".into();
+        manual.failover.manual_tag = Some(" B ".into());
+        manual.failover.all_dead_policy = "direct".into();
+        let norm = normalize_outbound_group(manual);
+        assert_eq!(norm.failover.manual_tag.as_deref(), Some("B"));
+        assert_eq!(norm.failover.all_dead_policy, "direct");
+        assert!(norm.failover.is_enabled());
     }
 
     #[test]

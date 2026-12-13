@@ -173,6 +173,50 @@ pub struct GroupTestResult {
 pub enum RouteDecision {
     Direct(String),
     Proxy(Box<ProxyNode>, String),
+    /// Ordered failover candidates: the first is the primary, the rest are retry/backup nodes.
+    ProxyCandidates {
+        candidates: Vec<ProxyNode>,
+        group: String,
+        outbound_group: String,
+        retry_max: u8,
+    },
+    /// The selected group has supported members but all are currently dead and
+    /// the group is configured to fail closed.
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HealthState {
+    #[default]
+    Unknown,
+    Alive,
+    Dead,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NodeHealth {
+    state: HealthState,
+    consecutive_failures: u32,
+    consecutive_probe_failures: u32,
+    cooldown_until_unix: u64,
+}
+
+struct GroupSelection {
+    candidates: Vec<ProxyNode>,
+    had_supported_members: bool,
+    reason: &'static str,
+}
+
+const FAILOVER_PROBE_FAIL_THRESHOLD: u32 = 2;
+const FAILOVER_BASE_COOLDOWN_SECS: u64 = 15;
+const FAILOVER_MAX_COOLDOWN_SECS: u64 = 300;
+const FAILOVER_MAX_RETRY: u8 = 2;
+
+fn is_connection_refused(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("econnrefused")
 }
 
 pub struct AppState {
@@ -197,6 +241,9 @@ pub struct AppState {
     pub prev_cpu_stat: Mutex<Option<(u64, u64)>>,
     pub latencies_ms: RwLock<HashMap<String, i64>>,
     pub latency_errors: RwLock<HashMap<String, String>>,
+    node_health: RwLock<HashMap<String, NodeHealth>>,
+    pending_probe_groups: Mutex<HashSet<String>>,
+    manual_fallback_groups: RwLock<HashSet<String>>,
     pub speedtest_progress: RwLock<SpeedtestProgress>,
     pub pool: Arc<FakeIpPool>,
     pub rules: Arc<DomainRules>,
@@ -292,6 +339,9 @@ impl AppState {
             prev_cpu_stat: Mutex::new(None),
             latencies_ms: RwLock::new(HashMap::new()),
             latency_errors: RwLock::new(HashMap::new()),
+            node_health: RwLock::new(HashMap::new()),
+            pending_probe_groups: Mutex::new(HashSet::new()),
+            manual_fallback_groups: RwLock::new(HashSet::new()),
             speedtest_progress: RwLock::new(SpeedtestProgress::default()),
             pool,
             rules,
@@ -604,6 +654,9 @@ impl AppState {
                     if g.selected.as_deref() == Some(original_tag) {
                         g.selected = Some(new_tag.clone());
                     }
+                    if g.failover.manual_tag.as_deref() == Some(original_tag) {
+                        g.failover.manual_tag = Some(new_tag.clone());
+                    }
                 }
             }
             {
@@ -669,6 +722,7 @@ impl AppState {
         let lats = self.latencies_ms.read().unwrap().clone();
         let mut next = Vec::with_capacity(incoming.len());
         for raw in incoming {
+            let raw_manual = raw.failover.manual_tag.clone();
             let mut g = normalize_outbound_group(raw);
             let old_opt = existing.iter().find(|x| x.name == g.name);
 
@@ -699,6 +753,15 @@ impl AppState {
                 }
                 g.static_nodes = snaps;
             }
+            if g.group_mode == "dynamic" {
+                // Dynamic members are recomputed above; restore a valid manual pin
+                // that normalize_outbound_group may have cleared when members were empty.
+                if let Some(tag) = raw_manual {
+                    if g.members.contains(&tag) {
+                        g.failover.manual_tag = Some(tag);
+                    }
+                }
+            }
 
             // Preserve runtime selection/timestamp if group already existed and selection is still valid
             if let Some(old) = old_opt {
@@ -718,12 +781,33 @@ impl AppState {
                     g.selected = None;
                 }
             }
+            if g.failover
+                .manual_tag
+                .as_deref()
+                .map(|tag| !g.members.iter().any(|m| m == tag))
+                .unwrap_or(false)
+            {
+                g.failover.manual_tag = None;
+            }
             if g.selected.is_none() {
                 g.selected = pick_best_member_from_latencies(&g.members, &lats);
             }
             if !next.iter().any(|x: &OutboundGroup| x.name == g.name) {
                 next.push(g);
             }
+        }
+        {
+            let mut flags = self.manual_fallback_groups.write().unwrap();
+            flags.retain(|name| {
+                let Some(old) = existing.iter().find(|g| &g.name == name) else {
+                    return false;
+                };
+                let Some(new) = next.iter().find(|g| &g.name == name) else {
+                    return false;
+                };
+                old.failover.manual_tag == new.failover.manual_tag
+                    && old.failover.mode == new.failover.mode
+            });
         }
         *self.outbound_groups.write().unwrap() = next;
         self.reconcile_domain_groups();
@@ -742,22 +826,291 @@ impl AppState {
         self.find_supported_node(tag)
     }
 
-    pub fn resolve_outbound_group_node(&self, group_name: &str) -> Option<ProxyNode> {
-        let group = {
-            let groups = self.outbound_groups.read().unwrap();
-            groups.iter().find(|g| g.name == group_name).cloned()
-        }?;
-        if let Some(ref sel) = group.selected {
-            if let Some(node) = self.resolve_group_member_node(&group, sel) {
-                return Some(node);
+    pub fn get_outbound_group(&self, name: &str) -> Option<OutboundGroup> {
+        self.outbound_groups
+            .read()
+            .unwrap()
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+    }
+
+    fn node_health_snapshot(&self, tag: &str) -> NodeHealth {
+        self.node_health
+            .read()
+            .unwrap()
+            .get(tag)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn node_state_at(&self, tag: &str, now_unix: u64) -> HealthState {
+        let health = self.node_health_snapshot(tag);
+        match health.state {
+            HealthState::Dead if now_unix >= health.cooldown_until_unix => HealthState::Unknown,
+            other => other,
+        }
+    }
+
+    fn node_is_available(&self, tag: &str, now_unix: u64) -> bool {
+        self.node_state_at(tag, now_unix) != HealthState::Dead
+    }
+
+    pub fn mark_node_success(&self, tag: &str) {
+        if tag.is_empty() {
+            return;
+        }
+        let mut health = self.node_health.write().unwrap();
+        let h = health.entry(tag.to_string()).or_default();
+        h.state = HealthState::Alive;
+        h.consecutive_failures = 0;
+        h.consecutive_probe_failures = 0;
+        h.cooldown_until_unix = 0;
+    }
+
+    pub fn mark_node_failed(&self, group_name: &str, tag: &str, err: &str) {
+        if tag.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        {
+            let mut health = self.node_health.write().unwrap();
+            let h = health.entry(tag.to_string()).or_default();
+            h.consecutive_failures = h.consecutive_failures.saturating_add(1);
+            let immediate = is_connection_refused(err);
+            if immediate || h.consecutive_failures >= FAILOVER_PROBE_FAIL_THRESHOLD {
+                h.state = HealthState::Dead;
+                let exp = h.consecutive_failures.saturating_sub(1).min(5);
+                let cooldown = FAILOVER_BASE_COOLDOWN_SECS
+                    .saturating_mul(1u64 << exp)
+                    .min(FAILOVER_MAX_COOLDOWN_SECS);
+                h.cooldown_until_unix = now.saturating_add(cooldown);
             }
         }
+        if !group_name.is_empty() {
+            self.request_group_probe(group_name);
+        }
+    }
+
+    pub fn mark_probe_success(&self, tag: &str, _latency_ms: i64) {
+        if tag.is_empty() {
+            return;
+        }
+        let mut health = self.node_health.write().unwrap();
+        let h = health.entry(tag.to_string()).or_default();
+        h.state = HealthState::Alive;
+        h.consecutive_failures = 0;
+        h.consecutive_probe_failures = 0;
+        h.cooldown_until_unix = 0;
+    }
+
+    pub fn mark_probe_failure(&self, tag: &str) {
+        if tag.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let mut health = self.node_health.write().unwrap();
+        let h = health.entry(tag.to_string()).or_default();
+        h.consecutive_probe_failures = h.consecutive_probe_failures.saturating_add(1);
+        if h.consecutive_probe_failures >= FAILOVER_PROBE_FAIL_THRESHOLD {
+            h.state = HealthState::Dead;
+            h.cooldown_until_unix = now.saturating_add(FAILOVER_BASE_COOLDOWN_SECS);
+        }
+    }
+
+    pub fn request_group_probe(&self, group_name: &str) {
+        if group_name.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_probe_groups.lock() {
+            pending.insert(group_name.trim().to_string());
+        }
+    }
+
+    pub fn take_pending_probe_groups(&self) -> Vec<String> {
+        let mut pending = match self.pending_probe_groups.lock() {
+            Ok(p) => p,
+            Err(_) => return Vec::new(),
+        };
+        pending.drain().collect()
+    }
+
+    fn select_group_candidates(&self, group: &OutboundGroup) -> GroupSelection {
+        let now = now_unix_secs();
+        let mut resolved: Vec<ProxyNode> = Vec::new();
         for member in &group.members {
-            if let Some(node) = self.resolve_group_member_node(&group, member) {
-                return Some(node);
+            if let Some(node) = self.resolve_group_member_node(group, member) {
+                resolved.push(node);
             }
         }
-        None
+        let had_supported_members = !resolved.is_empty();
+
+        // Legacy mode: keep the current selected node (or the first member) and
+        // never filter by health, so upgrading does not change behavior.
+        if !group.failover.is_enabled() {
+            let primary = group
+                .selected
+                .as_deref()
+                .and_then(|tag| resolved.iter().find(|n| n.tag == tag).cloned())
+                .or_else(|| resolved.first().cloned());
+            return GroupSelection {
+                candidates: primary.into_iter().collect(),
+                had_supported_members,
+                reason: "off",
+            };
+        }
+
+        let available: Vec<ProxyNode> = resolved
+            .into_iter()
+            .filter(|n| self.node_is_available(&n.tag, now))
+            .collect();
+        if available.is_empty() {
+            return GroupSelection {
+                candidates: Vec::new(),
+                had_supported_members,
+                reason: "all-dead",
+            };
+        }
+
+        match group.failover.mode.as_str() {
+            "manual" => {
+                let manual = group
+                    .failover
+                    .manual_tag
+                    .as_deref()
+                    .and_then(|tag| available.iter().find(|n| n.tag == tag).cloned());
+                let current = group
+                    .selected
+                    .as_deref()
+                    .and_then(|tag| available.iter().find(|n| n.tag == tag).cloned());
+                let fallback_active = self
+                    .manual_fallback_groups
+                    .read()
+                    .unwrap()
+                    .contains(&group.name);
+                let (primary, fallback_now) = match manual {
+                    Some(m) => {
+                        if fallback_active && !group.failover.manual_auto_recover {
+                            match current {
+                                Some(cur) if cur.tag != m.tag => (cur, true),
+                                _ => (m, false),
+                            }
+                        } else {
+                            (m, false)
+                        }
+                    }
+                    None => (current.unwrap_or_else(|| available[0].clone()), true),
+                };
+                {
+                    let mut set = self.manual_fallback_groups.write().unwrap();
+                    if fallback_now {
+                        set.insert(group.name.clone());
+                    } else {
+                        set.remove(&group.name);
+                    }
+                }
+                let is_manual_primary =
+                    group.failover.manual_tag.as_deref() == Some(primary.tag.as_str());
+                let mut candidates = Vec::with_capacity(available.len());
+                candidates.push(primary);
+                for node in available {
+                    if !candidates.iter().any(|n| n.tag == node.tag) {
+                        candidates.push(node);
+                    }
+                }
+                GroupSelection {
+                    candidates,
+                    had_supported_members,
+                    reason: if is_manual_primary {
+                        "manual"
+                    } else {
+                        "manual-fallback"
+                    },
+                }
+            }
+            "priority" => GroupSelection {
+                candidates: available,
+                had_supported_members,
+                reason: "priority",
+            },
+            _ => {
+                let lats = self.latencies_ms.read().unwrap();
+                let latency_of = |tag: &str| lats.get(tag).copied().filter(|&ms| ms >= 0);
+
+                let mut sorted = available;
+                sorted.sort_by_key(|n| match latency_of(&n.tag) {
+                    Some(ms) => (false, ms),
+                    None => (true, i64::MAX),
+                });
+
+                let best = sorted.first().cloned();
+                let current = group
+                    .selected
+                    .as_deref()
+                    .and_then(|tag| sorted.iter().find(|n| n.tag == tag).cloned());
+                let tolerance = group.failover.tolerance_ms as i64;
+
+                let primary = match (current, best) {
+                    (Some(cur), Some(best)) => {
+                        match (latency_of(&cur.tag), latency_of(&best.tag)) {
+                            (Some(cur_ms), Some(best_ms))
+                                if cur_ms <= best_ms.saturating_add(tolerance) =>
+                            {
+                                cur
+                            }
+                            // No probe data yet: keep the persisted selection
+                            // until the startup probe supplies fresh latency.
+                            (None, None) => cur,
+                            _ => best,
+                        }
+                    }
+                    (Some(cur), None) => cur,
+                    (None, Some(best)) => best,
+                    (None, None) => unreachable!("available group must not be empty"),
+                };
+
+                let mut candidates = Vec::with_capacity(sorted.len());
+                candidates.push(primary.clone());
+                for node in sorted {
+                    if node.tag != primary.tag {
+                        candidates.push(node);
+                    }
+                }
+                GroupSelection {
+                    candidates,
+                    had_supported_members,
+                    reason: "latency",
+                }
+            }
+        }
+    }
+
+    fn update_group_selected(&self, group_name: &str, tag: &str, reason: &str) {
+        let changed = {
+            let mut groups = self.outbound_groups.write().unwrap();
+            match groups.iter_mut().find(|g| g.name == group_name) {
+                Some(g) if g.selected.as_deref() != Some(tag) => {
+                    eprintln!(
+                        "[failover] group [{}] selected [{}] ({})",
+                        group_name, tag, reason
+                    );
+                    g.selected = Some(tag.to_string());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist_state();
+        }
+    }
+
+    pub fn resolve_outbound_group_node(&self, group_name: &str) -> Option<ProxyNode> {
+        let group = self.get_outbound_group(group_name)?;
+        self.select_group_candidates(&group)
+            .candidates
+            .into_iter()
+            .next()
     }
 
     pub fn select_node_by_tag(&self, tag: &str) -> Result<(), String> {
@@ -822,15 +1175,25 @@ impl AppState {
                             g.selected = pick_best_member_from_latencies(&g.members, &lats);
                         }
                     }
+                    if g.failover
+                        .manual_tag
+                        .as_deref()
+                        .map(|t| tag_set.contains(t))
+                        .unwrap_or(false)
+                    {
+                        g.failover.manual_tag = None;
+                    }
                 }
             }
         }
         {
             let mut lats = self.latencies_ms.write().unwrap();
             let mut errs = self.latency_errors.write().unwrap();
+            let mut health = self.node_health.write().unwrap();
             for tag in &tag_set {
                 lats.remove(*tag);
                 errs.remove(*tag);
+                health.remove(*tag);
             }
         }
         self.reconcile_domain_groups();
@@ -1059,15 +1422,25 @@ impl AppState {
                             g.selected = pick_best_member_from_latencies(&g.members, &lats);
                         }
                     }
+                    if g.failover
+                        .manual_tag
+                        .as_deref()
+                        .map(|t| removed_tags.iter().any(|r| r == t))
+                        .unwrap_or(false)
+                    {
+                        g.failover.manual_tag = None;
+                    }
                 }
             }
         }
         {
             let mut map = self.latencies_ms.write().unwrap();
             let mut errs = self.latency_errors.write().unwrap();
+            let mut health = self.node_health.write().unwrap();
             for t in removed_tags {
                 map.remove(t);
                 errs.remove(t);
+                health.remove(t);
             }
         }
     }
@@ -1234,8 +1607,31 @@ impl AppState {
             return RouteDecision::Direct(group_name);
         }
         if let Some(og_name) = outbound.strip_prefix(OUTBOUND_GROUP_PREFIX) {
-            if let Some(node) = self.resolve_outbound_group_node(og_name) {
-                return RouteDecision::Proxy(Box::new(node), group_name);
+            if let Some(group) = self.get_outbound_group(og_name) {
+                let selection = self.select_group_candidates(&group);
+                if let Some(primary) = selection.candidates.first().cloned() {
+                    if group.failover.is_enabled() {
+                        self.update_group_selected(og_name, &primary.tag, selection.reason);
+                    }
+                    if group.failover.is_enabled() && selection.candidates.len() > 1 {
+                        return RouteDecision::ProxyCandidates {
+                            candidates: selection.candidates,
+                            group: group_name,
+                            outbound_group: og_name.to_string(),
+                            retry_max: group.failover.retry_max.min(FAILOVER_MAX_RETRY),
+                        };
+                    }
+                    return RouteDecision::Proxy(Box::new(primary), group_name);
+                }
+                if selection.had_supported_members && group.failover.is_enabled() {
+                    if group.failover.all_dead_policy == "direct" {
+                        return RouteDecision::Direct(group_name);
+                    }
+                    return RouteDecision::Unavailable(format!(
+                        "出口组「{}」暂无可用节点",
+                        og_name
+                    ));
+                }
             }
         } else if outbound != "__default__" {
             if let Some(node) = self.find_supported_node(outbound) {
@@ -1495,6 +1891,16 @@ impl AppState {
             rec.status = status;
         }
     }
+
+    pub fn update_conn_node(&self, conn_id: u64, node: String) {
+        if conn_id == 0 || !self.is_conn_capture_active() {
+            return;
+        }
+        let mut q = self.recent_conns.write().unwrap();
+        if let Some(rec) = q.iter_mut().rev().find(|r| r.id == conn_id) {
+            rec.node = node;
+        }
+    }
 }
 
 /// Pick the fastest remaining member using cached latency test results (ignoring timeouts < 0);
@@ -1628,9 +2034,9 @@ pub async fn run_urltest_for_group(
     for h in handles {
         if let Ok((tag, res)) = h.await {
             tested += 1;
-            if let Ok(ms) = res {
-                if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
-                    best = Some((tag.clone(), ms));
+            if let Ok(ms) = &res {
+                if best.as_ref().map(|(_, b)| *ms < *b).unwrap_or(true) {
+                    best = Some((tag.clone(), *ms));
                 }
             }
             updates.push((tag, res));
@@ -1638,20 +2044,27 @@ pub async fn run_urltest_for_group(
     }
 
     for (tag, res) in updates {
+        let ok_ms = res.as_ref().ok().map(|ms| *ms as i64);
         state.record_latency_result(&tag, res);
+        match ok_ms {
+            Some(ms) => state.mark_probe_success(&tag, ms),
+            None => state.mark_probe_failure(&tag),
+        }
     }
 
     let now = now_unix_secs();
-    let (selected, best_ms) = match best {
-        Some((tag, ms)) => (Some(tag), Some(ms as i64)),
-        None => (None, None),
-    };
+    let best_ms = best.as_ref().map(|(_, ms)| *ms as i64);
 
     let final_selected = {
+        let group_snapshot = state.get_outbound_group(group_name)?;
+        let selection = state.select_group_candidates(&group_snapshot);
+        let chosen = selection.candidates.first().map(|n| n.tag.clone());
         let mut groups = state.outbound_groups.write().unwrap();
         let g = groups.iter_mut().find(|g| g.name == group_name)?;
-        if let Some(ref best_tag) = selected {
-            g.selected = Some(best_tag.clone());
+        if g.failover.is_enabled() {
+            g.selected = chosen;
+        } else if let Some((ref tag, _)) = best {
+            g.selected = Some(tag.clone());
         } else if g.selected.is_none() {
             g.selected = g.members.first().cloned();
         }
@@ -1781,6 +2194,24 @@ fn collect_referenced_ovpn_keys(
 
 /// Background scheduler that triggers urltest for OutboundGroups on interval or daily schedule.
 pub async fn run_urltest_scheduler(state: Arc<AppState>) {
+    // Probe groups that are actually routed to shortly after startup. This
+    // avoids trusting a persisted `selected` node that died while offline.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let names: Vec<String> = st
+                .get_outbound_groups()
+                .into_iter()
+                .filter(|g| is_outbound_group_in_use(&st, &g.name))
+                .map(|g| g.name)
+                .collect();
+            for name in names {
+                let _ = run_urltest_for_group(&st, &name).await;
+            }
+        });
+    }
+
     let mut ticker = tokio::time::interval(Duration::from_secs(20));
     // Skip immediate tick at t=0 so startup finishes cleanly first
     ticker.tick().await;
@@ -1797,7 +2228,13 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
                 .map(|g| g.name.clone())
                 .collect()
         };
-        for name in due_names {
+        let mut probe_names = due_names;
+        for name in state.take_pending_probe_groups() {
+            if is_outbound_group_in_use(&state, &name) && !probe_names.contains(&name) {
+                probe_names.push(name);
+            }
+        }
+        for name in probe_names {
             let _ = run_urltest_for_group(&state, &name).await;
         }
         let keep_ovpn = collect_referenced_ovpn_keys(&state);
@@ -2041,6 +2478,74 @@ async fn relay_with_idle_timeout<A, B>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn connect_proxy_route(
+    state: &Arc<AppState>,
+    target: &TargetAddr,
+    target_disp: &str,
+    mode: &'static str,
+    peer: SocketAddr,
+    group: String,
+    candidates: Vec<ProxyNode>,
+    outbound_group: String,
+    retry_max: u8,
+    global_pref: crate::config::IpPreference,
+) -> Result<(ProxyStream, u64), String> {
+    let max_attempts = candidates
+        .len()
+        .min((retry_max as usize).saturating_add(1))
+        .max(1);
+    let mut conn_id = 0u64;
+    let mut last_err = String::new();
+
+    for (idx, node) in candidates.iter().take(max_attempts).enumerate() {
+        if idx == 0 {
+            conn_id = state.push_conn(
+                mode,
+                peer.ip().to_string(),
+                target_disp.to_string(),
+                group.clone(),
+                node.tag.clone(),
+                "connecting".to_string(),
+            );
+        }
+        match ProxyStream::connect_with_pref(node, target, global_pref).await {
+            Ok(outbound) => {
+                state.mark_node_success(&node.tag);
+                if idx > 0 {
+                    state.update_conn_node(conn_id, node.tag.clone());
+                    state.update_conn_status(conn_id, format!("ok (failover -> {})", node.tag));
+                    eprintln!(
+                        "[{}] {} -> {} failover: [{}] -> [{}]",
+                        mode, peer, target_disp, candidates[0].tag, node.tag
+                    );
+                } else {
+                    state.update_conn_status(conn_id, "ok".to_string());
+                }
+                return Ok((outbound, conn_id));
+            }
+            Err(e) => {
+                let err = e.to_string();
+                state.mark_node_failed(&outbound_group, &node.tag, &err);
+                eprintln!(
+                    "[{}] {} -> {} via [{}] failed: {}",
+                    mode, peer, target_disp, node.tag, err
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    state.failed_conns.fetch_add(1, Ordering::Relaxed);
+    let reason = if last_err.is_empty() {
+        "no candidate".to_string()
+    } else {
+        last_err
+    };
+    state.update_conn_status(conn_id, format!("err: all candidates failed: {}", reason));
+    Err(reason)
+}
+
 async fn relay_target(
     mut inbound: TcpStream,
     peer: SocketAddr,
@@ -2054,7 +2559,7 @@ async fn relay_target(
 
     let target_disp = target.display();
     let global_pref = state.get_ip_preference();
-    match state.resolve_route(&target) {
+    let (candidates, group, outbound_group, retry_max) = match state.resolve_route(&target) {
         Ok(RouteDecision::Direct(group)) => {
             let conn_id = state.push_conn(
                 mode,
@@ -2089,43 +2594,28 @@ async fn relay_target(
                     state.update_conn_status(conn_id, format!("err: {}", e));
                 }
             }
+            state.active_conns.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
-        Ok(RouteDecision::Proxy(node, group)) => {
-            let conn_id = state.push_conn(
+        Ok(RouteDecision::Proxy(node, group)) => (vec![*node], group, String::new(), 0),
+        Ok(RouteDecision::ProxyCandidates {
+            candidates,
+            group,
+            outbound_group,
+            retry_max,
+        }) => (candidates, group, outbound_group, retry_max),
+        Ok(RouteDecision::Unavailable(reason)) => {
+            state.failed_conns.fetch_add(1, Ordering::Relaxed);
+            state.push_conn(
                 mode,
                 peer.ip().to_string(),
-                target_disp.clone(),
-                group,
-                node.tag.clone(),
-                "connecting".to_string(),
+                target_disp,
+                "-".to_string(),
+                "-".to_string(),
+                format!("err: {}", reason),
             );
-            match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
-                Ok(mut outbound) => {
-                    state.update_conn_status(conn_id, "ok".to_string());
-                    let activity = AtomicBool::new(true);
-                    let mut counted = CountingStream::new(
-                        &mut inbound,
-                        &state.bytes_up,
-                        &state.bytes_down,
-                        &activity,
-                    );
-                    relay_with_idle_timeout(
-                        &mut counted,
-                        &mut outbound,
-                        &activity,
-                        RELAY_IDLE_TIMEOUT,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                    state.update_conn_status(conn_id, format!("err: {}", e));
-                    eprintln!(
-                        "[{}] {} -> {} via [{}] failed: {}",
-                        mode, peer, target_disp, node.tag, e
-                    );
-                }
-            }
+            state.active_conns.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
         Err(e) => {
             state.failed_conns.fetch_add(1, Ordering::Relaxed);
@@ -2137,7 +2627,29 @@ async fn relay_target(
                 "-".to_string(),
                 format!("err: {}", e),
             );
+            state.active_conns.fetch_sub(1, Ordering::Relaxed);
+            return;
         }
+    };
+
+    if let Ok((mut outbound, _conn_id)) = connect_proxy_route(
+        &state,
+        &target,
+        &target_disp,
+        mode,
+        peer,
+        group,
+        candidates,
+        outbound_group,
+        retry_max,
+        global_pref,
+    )
+    .await
+    {
+        let activity = AtomicBool::new(true);
+        let mut counted =
+            CountingStream::new(&mut inbound, &state.bytes_up, &state.bytes_down, &activity);
+        relay_with_idle_timeout(&mut counted, &mut outbound, &activity, RELAY_IDLE_TIMEOUT).await;
     }
 
     state.active_conns.fetch_sub(1, Ordering::Relaxed);
@@ -2451,19 +2963,23 @@ async fn handle_mixed_client(
                     }
                 }
                 Ok(RouteDecision::Proxy(node, group)) => {
-                    let conn_id = state.push_conn(
+                    match connect_proxy_route(
+                        &state,
+                        &target,
+                        &target_disp,
                         "http",
-                        peer.ip().to_string(),
-                        target_disp,
+                        peer,
                         group,
-                        node.tag.clone(),
-                        "connecting".into(),
-                    );
-                    match ProxyStream::connect_with_pref(&node, &target, global_pref).await {
-                        Ok(mut out) => {
+                        vec![*node],
+                        String::new(),
+                        0,
+                        global_pref,
+                    )
+                    .await
+                    {
+                        Ok((mut out, _)) => {
                             crate::sys::set_tcp_keepalive(&stream, 60, 15, 4);
                             let _ = out.write_all(rebuilt.as_bytes()).await;
-                            state.update_conn_status(conn_id, "ok".into());
                             let activity = AtomicBool::new(true);
                             let mut counted = CountingStream::new(
                                 &mut stream,
@@ -2479,16 +2995,59 @@ async fn handle_mixed_client(
                             )
                             .await;
                         }
-                        Err(e) => {
-                            state.failed_conns.fetch_add(1, Ordering::Relaxed);
-                            state.update_conn_status(conn_id, format!("err: {}", e));
+                        Err(_) => {
                             let _ = stream
                                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                                 .await;
                         }
                     }
                 }
-                Err(_) => {
+                Ok(RouteDecision::ProxyCandidates {
+                    candidates,
+                    group,
+                    outbound_group,
+                    retry_max,
+                }) => {
+                    match connect_proxy_route(
+                        &state,
+                        &target,
+                        &target_disp,
+                        "http",
+                        peer,
+                        group,
+                        candidates,
+                        outbound_group,
+                        retry_max,
+                        global_pref,
+                    )
+                    .await
+                    {
+                        Ok((mut out, _)) => {
+                            crate::sys::set_tcp_keepalive(&stream, 60, 15, 4);
+                            let _ = out.write_all(rebuilt.as_bytes()).await;
+                            let activity = AtomicBool::new(true);
+                            let mut counted = CountingStream::new(
+                                &mut stream,
+                                &state.bytes_up,
+                                &state.bytes_down,
+                                &activity,
+                            );
+                            relay_with_idle_timeout(
+                                &mut counted,
+                                &mut out,
+                                &activity,
+                                RELAY_IDLE_TIMEOUT,
+                            )
+                            .await;
+                        }
+                        Err(_) => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                }
+                Ok(RouteDecision::Unavailable(_)) | Err(_) => {
                     state.failed_conns.fetch_add(1, Ordering::Relaxed);
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -2535,6 +3094,7 @@ fn host_to_target(host: &str, port: u16) -> TargetAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::model::FailoverConfig;
     use crate::config::DomainGroup;
     use crate::routing::find_duplicate_domains;
 
@@ -2571,6 +3131,28 @@ mod tests {
         }
     }
 
+    fn make_group(name: &str, members: &[&str], failover: FailoverConfig) -> OutboundGroup {
+        OutboundGroup {
+            name: name.into(),
+            members: members.iter().map(|m| (*m).to_string()).collect(),
+            group_mode: "static".into(),
+            static_nodes: vec![],
+            auto_prune_deleted: false,
+            dyn_sub_id: String::new(),
+            dyn_name_keyword: String::new(),
+            dyn_host_keyword: String::new(),
+            dyn_update_trigger: "any_sub".into(),
+            dyn_trigger_sub_id: String::new(),
+            speedtest_target: String::new(),
+            schedule_mode: "interval".into(),
+            interval_secs: 3600,
+            daily_time: "04:00".into(),
+            selected: None,
+            last_tested_unix: 0,
+            failover,
+        }
+    }
+
     #[test]
     fn test_domain_check_three_cases_and_outbound_group() {
         let nodes = vec![dummy_node("HK-1"), dummy_node("JP-1")];
@@ -2591,6 +3173,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: Some("JP-1".into()),
             last_tested_unix: 100,
+            failover: FailoverConfig::default(),
         }];
         let rules = Arc::new(DomainRules::new(vec![
             DomainGroup {
@@ -2644,6 +3227,216 @@ mod tests {
         assert!(normalize_check_domain("999.999").is_none());
     }
 
+    fn failover_state(group: OutboundGroup, nodes: Vec<ProxyNode>) -> Arc<AppState> {
+        let rules = Arc::new(DomainRules::new(vec![DomainGroup {
+            name: "代理".into(),
+            outbound: format!("group:{}", group.name),
+            domains: vec!["example.com".into()],
+            fallback: "direct".into(),
+            enabled: true,
+        }]));
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
+        Arc::new(AppState::new(
+            nodes,
+            vec![group],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            rules,
+            "br0".into(),
+            15353,
+            12345,
+            2334,
+            None,
+        ))
+    }
+
+    fn primary_tag(decision: RouteDecision) -> Option<String> {
+        match decision {
+            RouteDecision::Proxy(node, _) => Some(node.tag.clone()),
+            RouteDecision::ProxyCandidates { candidates, .. } => {
+                candidates.first().map(|n| n.tag.clone())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_failover_latency_tolerance_all_dead_and_direct() {
+        let mut group = make_group(
+            "G",
+            &["N1", "N2"],
+            FailoverConfig {
+                mode: "latency".into(),
+                tolerance_ms: 100,
+                retry_max: 1,
+                ..Default::default()
+            },
+        );
+        group.selected = Some("N1".into());
+        let st = failover_state(group, vec![dummy_node("N1"), dummy_node("N2")]);
+        {
+            let mut lats = st.latencies_ms.write().unwrap();
+            lats.insert("N1".into(), 100);
+            lats.insert("N2".into(), 150);
+        }
+
+        // N2 is faster but inside the tolerance window, keep N1.
+        assert_eq!(
+            st.resolve_outbound_group_node("G").map(|n| n.tag),
+            Some("N1".into())
+        );
+
+        // N1 becomes much slower: switch to N2.
+        {
+            let mut lats = st.latencies_ms.write().unwrap();
+            lats.insert("N1".into(), 400);
+            lats.insert("N2".into(), 100);
+        }
+        assert_eq!(
+            st.resolve_outbound_group_node("G").map(|n| n.tag),
+            Some("N2".into())
+        );
+
+        // Connection refused marks N1 dead immediately.
+        st.mark_node_failed("G", "N1", "connection refused");
+        assert_eq!(
+            st.resolve_outbound_group_node("G").map(|n| n.tag),
+            Some("N2".into())
+        );
+
+        // N2 needs two timeout failures before it is marked dead.
+        st.mark_node_failed("G", "N2", "timed out");
+        assert_eq!(
+            st.resolve_outbound_group_node("G").map(|n| n.tag),
+            Some("N2".into())
+        );
+        st.mark_node_failed("G", "N2", "timed out");
+        assert!(st.resolve_outbound_group_node("G").is_none());
+
+        let route = st
+            .resolve_route(&TargetAddr::Domain("example.com".into(), 443))
+            .unwrap();
+        assert!(matches!(route, RouteDecision::Unavailable(_)));
+
+        // Explicit direct fallback is opt-in.
+        {
+            let mut groups = st.outbound_groups.write().unwrap();
+            groups[0].failover.all_dead_policy = "direct".into();
+        }
+        let route = st
+            .resolve_route(&TargetAddr::Domain("example.com".into(), 443))
+            .unwrap();
+        assert!(matches!(route, RouteDecision::Direct(_)));
+    }
+
+    #[test]
+    fn test_failover_priority_manual_and_cooldown_recovery() {
+        let mut priority = make_group(
+            "P",
+            &["N1", "N2"],
+            FailoverConfig {
+                mode: "priority".into(),
+                retry_max: 1,
+                ..Default::default()
+            },
+        );
+        priority.selected = Some("N2".into());
+        let st = failover_state(priority, vec![dummy_node("N1"), dummy_node("N2")]);
+        {
+            let mut lats = st.latencies_ms.write().unwrap();
+            lats.insert("N1".into(), 300);
+            lats.insert("N2".into(), 50);
+        }
+        // Priority order wins even though N2 is faster.
+        assert_eq!(
+            st.resolve_outbound_group_node("P").map(|n| n.tag),
+            Some("N1".into())
+        );
+
+        st.mark_node_failed("P", "N1", "connection refused");
+        assert_eq!(
+            st.resolve_outbound_group_node("P").map(|n| n.tag),
+            Some("N2".into())
+        );
+        // Cooldown expiry turns Dead back into an allowed probationary node.
+        if let Some(h) = st.node_health.write().unwrap().get_mut("N1") {
+            h.cooldown_until_unix = 0;
+        }
+        assert_eq!(
+            st.resolve_outbound_group_node("P").map(|n| n.tag),
+            Some("N1".into())
+        );
+
+        let mut manual = make_group(
+            "M",
+            &["N1", "N2"],
+            FailoverConfig {
+                mode: "manual".into(),
+                manual_tag: Some("N1".into()),
+                manual_auto_recover: false,
+                ..Default::default()
+            },
+        );
+        manual.selected = Some("N1".into());
+        let st = failover_state(manual, vec![dummy_node("N1"), dummy_node("N2")]);
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        // Initially the pinned node is used.
+        assert_eq!(
+            primary_tag(st.resolve_route(&target).unwrap()),
+            Some("N1".into())
+        );
+        // A dead pinned node falls back to the other member.
+        st.mark_node_failed("M", "N1", "connection refused");
+        assert_eq!(
+            primary_tag(st.resolve_route(&target).unwrap()),
+            Some("N2".into())
+        );
+        // Simulate the pinned node recovering; without auto-recover we stay on N2.
+        if let Some(h) = st.node_health.write().unwrap().get_mut("N1") {
+            h.state = HealthState::Unknown;
+            h.consecutive_failures = 0;
+            h.cooldown_until_unix = 0;
+        }
+        assert_eq!(
+            primary_tag(st.resolve_route(&target).unwrap()),
+            Some("N2".into())
+        );
+        // Opt-in auto recovery switches back to the pinned node.
+        {
+            let mut groups = st.outbound_groups.write().unwrap();
+            groups[0].failover.manual_auto_recover = true;
+        }
+        assert_eq!(
+            primary_tag(st.resolve_route(&target).unwrap()),
+            Some("N1".into())
+        );
+        // A dead pinned node falls back again.
+        st.mark_node_failed("M", "N1", "connection refused");
+        assert_eq!(
+            primary_tag(st.resolve_route(&target).unwrap()),
+            Some("N2".into())
+        );
+    }
+
+    #[test]
+    fn test_failover_off_preserves_legacy_selection() {
+        let mut group = make_group("L", &["N1", "N2"], FailoverConfig::default());
+        group.selected = Some("N2".into());
+        let st = failover_state(group, vec![dummy_node("N1"), dummy_node("N2")]);
+        {
+            let mut lats = st.latencies_ms.write().unwrap();
+            lats.insert("N1".into(), 10);
+            lats.insert("N2".into(), 900);
+        }
+        // `off` must keep the persisted selection, not the fastest node.
+        assert_eq!(
+            st.resolve_outbound_group_node("L").map(|n| n.tag),
+            Some("N2".into())
+        );
+    }
+
     #[test]
     fn test_duplicate_domains_and_urltest_schedule() {
         let dups = find_duplicate_domains(&[
@@ -2686,6 +3479,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: None,
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         };
         assert!(is_group_due_for_urltest(&g, cst_04_05));
         let mut g_done = g.clone();
@@ -2759,6 +3553,7 @@ mod tests {
                 daily_time: "04:00".into(),
                 selected: None,
                 last_tested_unix: 0,
+                failover: FailoverConfig::default(),
             },
             OutboundGroup {
                 name: "动态日本".into(),
@@ -2777,6 +3572,7 @@ mod tests {
                 daily_time: "04:00".into(),
                 selected: None,
                 last_tested_unix: 0,
+                failover: FailoverConfig::default(),
             },
         ]);
 
@@ -2861,6 +3657,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: None,
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         }]);
 
         // Deleting HK-1 prunes the static group to empty, so FallbackDefault -> __default__ and FallbackDirect -> __direct__
@@ -2922,6 +3719,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: Some("N1".into()),
             last_tested_unix: 100,
+            failover: FailoverConfig::default(),
         }]);
 
         // User removes N1 from the static group via edit -> should immediately select N3 (55 ms < 180 ms)
@@ -2942,6 +3740,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: Some("N1".into()),
             last_tested_unix: 100,
+            failover: FailoverConfig::default(),
         }]);
         assert_eq!(st.get_outbound_groups()[0].selected.as_deref(), Some("N3"));
 
@@ -2964,6 +3763,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: Some("N3".into()),
             last_tested_unix: 100,
+            failover: FailoverConfig::default(),
         }]);
         assert_eq!(st.get_outbound_groups()[0].selected.as_deref(), Some("N2"));
     }
@@ -3040,6 +3840,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: Some("SUB-HK".into()),
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         }]);
 
         assert!(st.delete_subscription("sub_1"));
@@ -3650,6 +4451,7 @@ mod tests {
             schedule_mode: "interval".to_string(),
             daily_time: "04:00".to_string(),
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         };
 
         let dg_disabled = crate::config::DomainGroup {
@@ -3707,6 +4509,7 @@ mod tests {
             daily_time: "04:00".into(),
             selected: None,
             last_tested_unix: 0,
+            failover: FailoverConfig::default(),
         };
         assert_eq!(effective_group_speedtest_target(&g, "google"), "cloudflare");
 
@@ -3824,6 +4627,98 @@ mod tests {
         assert_eq!(&pong, b"ping");
 
         server.abort();
+    }
+
+    fn local_http_proxy_node(tag: &str, port: u16) -> ProxyNode {
+        let mut node = dummy_node(tag);
+        node.protocol = "http".into();
+        node.server = "127.0.0.1".into();
+        node.server_port = port;
+        node.tls_enabled = false;
+        node.sni.clear();
+        node
+    }
+
+    #[tokio::test]
+    async fn test_connect_proxy_route_retries_next_candidate() {
+        // Bad proxy: accepts and immediately closes, forcing a CONNECT failure.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = bad_listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        // Good proxy: accepts CONNECT, replies 200, then echoes 4 bytes.
+        let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = good_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if stream.read_exact(&mut tmp[..4]).await.is_ok() {
+                    let _ = stream.write_all(&tmp[..4]).await;
+                }
+            }
+        });
+
+        let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 64));
+        let state = Arc::new(AppState::new(
+            vec![],
+            vec![],
+            vec![],
+            None,
+            String::new(),
+            pool,
+            Arc::new(DomainRules::new(vec![])),
+            String::new(),
+            15353,
+            12345,
+            0,
+            None,
+        ));
+
+        let target = TargetAddr::Domain("example.com".into(), 80);
+        let peer: SocketAddr = "192.0.2.10:12345".parse().unwrap();
+        let (mut out, _) = connect_proxy_route(
+            &state,
+            &target,
+            "example.com:80",
+            "test",
+            peer,
+            "G".into(),
+            vec![
+                local_http_proxy_node("BAD", bad_port),
+                local_http_proxy_node("GOOD", good_port),
+            ],
+            "G".into(),
+            1,
+            IpPreference::default(),
+        )
+        .await
+        .expect("second candidate should succeed");
+        out.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        out.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
     }
 
     #[test]
@@ -4261,6 +5156,7 @@ mod tests {
                 daily_time: "04:00".into(),
                 selected: None,
                 last_tested_unix: 0,
+                failover: FailoverConfig::default(),
             },
             OutboundGroup {
                 name: "静态保留".into(),
@@ -4279,6 +5175,7 @@ mod tests {
                 daily_time: "04:00".into(),
                 selected: Some("SIN-SG [198.51.100.1]".into()),
                 last_tested_unix: 0,
+                failover: FailoverConfig::default(),
             },
         ]);
 

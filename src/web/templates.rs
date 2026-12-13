@@ -1,6 +1,8 @@
 use askama::Template;
 
-pub const ASSET_VERSION: &str = crate::VERSION;
+// Use the build timestamp so embedded JS/CSS changes bust browser caches even
+// when the release version string (e.g. "tplink") stays the same.
+pub const ASSET_VERSION: &str = crate::RELEASE_TIME;
 
 #[derive(Template)]
 #[template(path = "login.html")]

@@ -16,7 +16,7 @@
       </div>
     </div>
     <div class="muted" style="font-size:12px;margin-bottom:12px;">
-      <b>静态组合</b>：保存节点独立配置快照，删除全局节点不影响已加入组合的节点；<b>动态组合</b>：按订阅/名称关键词/Host关键词自动筛选并随订阅更新联动。
+      <b>静态组合</b>：保存节点独立配置快照，删除全局节点不影响已加入组合的节点；<b>动态组合</b>：按订阅/名称关键词/Host关键词自动筛选并随订阅更新联动。展开「故障转移」可启用延迟滞回、主备顺序或手动固定。
     </div>
     <div id="og-list" class="list-cards"></div>
     <div id="og-pager" class="pager-bar"></div>
@@ -122,6 +122,55 @@
           <input type="time" id="og-daily" value="04:00">
         </div>
       </div>
+
+      <details id="og-failover-box" style="margin-top:4px;">
+        <summary style="cursor:pointer;font-weight:600;">故障转移（可选）</summary>
+        <div class="row2" style="margin-top:8px;">
+          <div class="field">
+            <label>选择模式</label>
+            <select id="og-failover-mode" onchange="onOgFailoverChange()">
+              <option value="off">关闭（保持当前行为）</option>
+              <option value="latency">最低延迟 + 滞回</option>
+              <option value="priority">主备顺序（仅静态）</option>
+              <option value="manual">手动固定 + 兜底</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>全部不可用时</label>
+            <select id="og-failover-policy">
+              <option value="fail-closed">失败关闭（不泄漏直连）</option>
+              <option value="direct">允许直连</option>
+            </select>
+          </div>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label>连接重试次数</label>
+            <select id="og-failover-retry">
+              <option value="0">不重试</option>
+              <option value="1">重试 1 次</option>
+              <option value="2">重试 2 次</option>
+            </select>
+          </div>
+          <div class="field" id="og-failover-tolerance-box">
+            <label>切换阈值（毫秒，0=严格最低延迟）</label>
+            <input type="number" id="og-failover-tolerance" min="0" max="2000" value="150">
+          </div>
+        </div>
+        <div class="field" id="og-failover-manual-box" style="display:none;">
+          <label>固定节点</label>
+          <select id="og-failover-manual"></select>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;margin-top:6px;">
+            <input type="checkbox" id="og-failover-auto-recover" style="width:auto;">
+            <span>固定节点恢复后自动切回</span>
+          </label>
+        </div>
+        <div class="field" id="og-failover-priority-box" style="display:none;">
+          <label>主备优先级（从上到下）</label>
+          <div id="og-priority-order" class="preview-box"></div>
+          <div class="muted" style="font-size:11px;">仅静态组合支持；动态组合成员顺序会随订阅变化。</div>
+        </div>
+      </details>
     </div>
     <div class="modal-foot">
       <button class="sec" onclick="closeModal('modal-og')">取消</button>
