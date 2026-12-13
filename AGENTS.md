@@ -9,7 +9,7 @@ UniProxy 是面向通用 Linux（普通主机、企业级高并发网关）及�
 - 端口 `15353`：DNS 服务；
 - 端口 `9090`：仅允许局域网 IPv4 访问的 Web 管理控制台。
 
-在通用 Linux 上默认部署于 `/opt/uniproxy/` 并由 `scripts/uniproxy.sh` 守护，特定路由器机型脚本位于 `scripts/devices/`（如 `openwrt`、`sr7410`、`sr6211`）；在通用 Linux / 企业网关上通过 `OUTPUT` + `SO_MARK` 或 `PREROUTING` 自动适配 `nftables` 与 `iptables`。项目不引入外部重型 Web 框架，而是通过 Tokio listener、内置轻量 HTTP 解析器与 Askama 编译期模板提供管理界面。
+UniProxy 可部署于任意目录（将 `uniproxy`、`uniproxy.sh` 与 `devices/<device>.sh` 拷贝至目标目录即可），由 `scripts/uniproxy.sh` 守护；各目标平台的开机自启脚本位于 `scripts/devices/`（`generic_linux`、`openwrt`、`sr7410`、`sr6211`），仅负责开启/关闭/查询对应平台的开机自启；在通用 Linux / 企业网关上通过 `OUTPUT` + `SO_MARK` 或 `PREROUTING` 自动适配 `nftables` 与 `iptables`。项目不引入外部重型 Web 框架，而是通过 Tokio listener、内置轻量 HTTP 解析器与 Askama 编译期模板提供管理界面。
 
 ## 核心工程原则（必须严格遵守）
 
@@ -56,8 +56,7 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 
 二进制入口在 `src/main.rs`，启动流程如下：
 
-1. `config::load_singbox_config` 从 `sing-box-config.json` 加载初始节点和 DNS 设置。
-2. `config::load_saved_state` 从 `state.json`恢复节点、订阅、分组、IP 分组、活动节点和管理密码。
+1. `config::load_saved_state` 从 `state.json` 恢复节点、订阅、分组、IP 分组、活动节点和管理密码（仅在显式传入 `--config` 时加载外部初始 JSON 配置）。
 3. `src/proxy/mod.rs` 中的 `AppState` 保存路由选择、节点/订阅状态、登录会话、流量统计和最近连接记录。
 4. Tokio 并发运行 DNS、透明代理、混合代理、订阅调度、URL 测试和 Web 管理服务。
 5. 收到 SIGINT/SIGTERM 或进程退出时，清除透明代理的 iptables/ip6tables 规则。
