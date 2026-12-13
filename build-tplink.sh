@@ -9,7 +9,18 @@ cd "$(dirname "$0")"
 export PATH="/root/.cargo/bin:$PATH"
 export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
 export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar
-export RELEASE_VERSION="uniproxy-tplink"
+
+# Version scheme: base version from VERSION + build stamp (MMDD.HHMM).
+# The header badge shows e.g. v1.0.0-1213.2230, so every build is distinguishable.
+# Use Asia/Shanghai so the displayed build time matches the router's local time.
+RELEASE_TZ="${RELEASE_TZ:-Asia/Shanghai}"
+BASE_VERSION="$(cat VERSION 2>/dev/null | tr -d '[:space:]')"
+[ -n "$BASE_VERSION" ] || BASE_VERSION="0.0.0-dev"
+BUILD_STAMP="$(TZ="$RELEASE_TZ" date +%m%d.%H%M)"
+export RELEASE_TIME="$(TZ="$RELEASE_TZ" date +%Y-%m-%dT%H:%M:%S%:z)"
+export RELEASE_VERSION="v${BASE_VERSION}-${BUILD_STAMP}"
+echo "release version: ${RELEASE_VERSION}"
+echo "release time:    ${RELEASE_TIME}"
 
 echo "== cargo test =="
 cargo test --locked

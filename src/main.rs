@@ -123,8 +123,12 @@ fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    sys::tune_allocator();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("uniproxy {} ({})", VERSION, RELEASE_TIME);
+        return Ok(());
+    }
+    sys::tune_allocator();
 
     // 1. Unlock dual-core CPU affinity (critical on SR7410 where dlspeed/dropbear pins CPU 0)
     match sys::unlock_cpu_affinity() {
