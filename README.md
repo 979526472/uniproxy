@@ -113,7 +113,7 @@ sudo /opt/uniproxy/uniproxy.sh start
 sudo /opt/uniproxy/uniproxy.sh autostart enable generic_linux
 ```
 
-浏览器打开 `http://127.0.0.1:9090`（默认密码 `admin`）即可配置节点并开启透明代理。
+浏览器打开 `http://<设备局域网IP>:9090`（本机访问可用 `http://127.0.0.1:9090`，默认密码 `admin`）即可配置节点并开启透明代理。
 
 ---
 

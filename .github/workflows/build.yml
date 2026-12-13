@@ -252,7 +252,7 @@ jobs:
           sudo /opt/uniproxy/uniproxy.sh autostart enable generic_linux
           \`\`\`
 
-          > 控制台：\`http://127.0.0.1:9090\`（默认密码 \`admin\`）。
+          > 控制台：\`http://<设备局域网IP>:9090\`（本机访问可用 \`http://127.0.0.1:9090\`，默认密码 \`admin\`）。
           > 常用运维：\`status\` / \`restart\` / \`stop\` / \`reset-password\` / \`autostart disable generic_linux\`。
           > 卸载：先执行 \`autostart disable <设备别名>\` 与 \`stop\`，再删除安装目录即可。
 
