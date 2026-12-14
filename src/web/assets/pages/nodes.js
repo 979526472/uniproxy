@@ -513,7 +513,7 @@ async function selectNode(tag) {
   } catch (e) { toast(e.message, 'err'); }
 }
 async function deleteNode(tag) {
-  if (!confirm(`确定删除节点「${tag}」？若域名组直接绑定该节点，将自动回退为直连。`)) return;
+  if (!confirm(`确定删除节点「${tag}」？若域名组或 IP 组直接绑定该节点，将按回退策略自动处理。`)) return;
   try {
     await api('/api/node/delete', {method:'POST', body: JSON.stringify({tag})});
     toast('已删除节点');

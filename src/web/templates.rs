@@ -446,11 +446,20 @@ mod tests {
             std::str::from_utf8(lookup_asset("/assets/pages/domain_groups.js").unwrap().1).unwrap();
         assert!(dg_js.contains("STATE.groups.unshift("));
         assert!(!dg_js.contains("STATE.groups.push("));
+        assert!(dg_js.contains("fallback: 'default'"));
+        assert!(!dg_js.contains("fallback: 'direct'"));
 
         let ig_js =
             std::str::from_utf8(lookup_asset("/assets/pages/ip_groups.js").unwrap().1).unwrap();
         assert!(ig_js.contains("STATE.ip_groups.unshift("));
         assert!(!ig_js.contains("STATE.ip_groups.push("));
+        assert!(ig_js.contains("fallback: 'default'"));
+        assert!(!ig_js.contains("fallback: 'direct'"));
+
+        let dg_html = render_page("/domain-groups").expect("domain-groups page");
+        assert!(dg_html.contains("<option value=\"default\" selected>"));
+        let ig_html = render_page("/ip-groups").expect("ip-groups page");
+        assert!(ig_html.contains("<option value=\"default\" selected>"));
 
         let nodes_js =
             std::str::from_utf8(lookup_asset("/assets/pages/nodes.js").unwrap().1).unwrap();

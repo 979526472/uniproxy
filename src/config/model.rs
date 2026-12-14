@@ -53,7 +53,7 @@ fn default_speedtest_target() -> String {
 }
 
 fn default_dg_fallback() -> String {
-    "direct".to_string()
+    "default".to_string()
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -727,7 +727,7 @@ pub struct DomainGroup {
     pub outbound: String,
     pub domains: Vec<String>,
     /// Fallback when bound node is deleted or bound outbound group is empty/missing:
-    /// "direct" (default) | "default"
+    /// "default" (default) | "direct"
     #[serde(default = "default_dg_fallback")]
     pub fallback: String,
     #[serde(default = "default_supported")]
@@ -741,7 +741,7 @@ pub struct IpGroup {
     pub outbound: String,
     pub cidrs: Vec<String>,
     /// Fallback when bound node is deleted or bound outbound group is empty/missing:
-    /// "direct" (default) | "default"
+    /// "default" (default) | "direct"
     #[serde(default = "default_dg_fallback")]
     pub fallback: String,
     #[serde(default = "default_supported")]
@@ -1481,5 +1481,28 @@ mod tests {
         static_grp.speedtest_target = "cloudflare".into();
         let norm_static = normalize_outbound_group(static_grp);
         assert_eq!(norm_static.speedtest_target, "");
+    }
+
+    #[test]
+    fn test_domain_and_ip_group_fallback_defaults_to_default() {
+        let dg_json = r#"{"name":"AI","outbound":"__default__","domains":["example.com"]}"#;
+        let dg: DomainGroup = serde_json::from_str(dg_json).expect("domain group json");
+        assert_eq!(dg.fallback, "default");
+        assert!(dg.enabled);
+
+        let dg_direct_json = r#"{"name":"AI","outbound":"__default__","domains":["example.com"],"fallback":"direct"}"#;
+        let dg_direct: DomainGroup =
+            serde_json::from_str(dg_direct_json).expect("domain group direct json");
+        assert_eq!(dg_direct.fallback, "direct");
+
+        let ig_json = r#"{"name":"TG","outbound":"__default__","cidrs":["198.51.100.0/24"]}"#;
+        let ig: IpGroup = serde_json::from_str(ig_json).expect("ip group json");
+        assert_eq!(ig.fallback, "default");
+        assert!(ig.enabled);
+
+        let ig_direct_json = r#"{"name":"TG","outbound":"__default__","cidrs":["198.51.100.0/24"],"fallback":"direct"}"#;
+        let ig_direct: IpGroup =
+            serde_json::from_str(ig_direct_json).expect("ip group direct json");
+        assert_eq!(ig_direct.fallback, "direct");
     }
 }

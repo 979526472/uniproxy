@@ -127,10 +127,10 @@ fn normalize_and_compile_group(mut g: IpGroup) -> (IpGroup, CompiledIpGroup) {
     if g.outbound.is_empty() {
         g.outbound = "__default__".to_string();
     }
-    g.fallback = if g.fallback == "default" {
-        "default".to_string()
-    } else {
+    g.fallback = if g.fallback == "direct" {
         "direct".to_string()
+    } else {
+        "default".to_string()
     };
 
     let mut cidrs = Vec::new();
@@ -471,5 +471,28 @@ mod tests {
         );
         assert_eq!(rules.tproxy_rules_v4().len(), 1);
         assert_eq!(rules.tproxy_rules_v6().len(), 1);
+    }
+
+    #[test]
+    fn test_ip_group_fallback_normalization_defaults_to_default() {
+        let rules = IpRules::new(vec![
+            IpGroup {
+                name: "DefaultOnEmpty".into(),
+                outbound: "__default__".into(),
+                cidrs: vec!["198.51.100.0/24".into()],
+                fallback: "".into(),
+                enabled: true,
+            },
+            IpGroup {
+                name: "ExplicitDirect".into(),
+                outbound: "__default__".into(),
+                cidrs: vec!["203.0.113.0/24".into()],
+                fallback: "direct".into(),
+                enabled: true,
+            },
+        ]);
+        let groups = rules.get_groups();
+        assert_eq!(groups[0].fallback, "default");
+        assert_eq!(groups[1].fallback, "direct");
     }
 }

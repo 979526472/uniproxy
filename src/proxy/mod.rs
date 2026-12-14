@@ -863,7 +863,7 @@ impl AppState {
             nodes.iter().any(|n| n.tag == *outbound && n.supported)
         };
         if !valid {
-            *outbound = if fallback == "default" && has_any_supported {
+            *outbound = if fallback != "direct" && has_any_supported {
                 "__default__".to_string()
             } else {
                 "__direct__".to_string()
@@ -875,7 +875,7 @@ impl AppState {
 
     /// Reconcile domain groups and IP groups after node/outbound-group updates:
     /// if a group's bound node no longer exists or its bound outbound group is missing/empty,
-    /// fall back its outbound according to `fallback` ("default" -> "__default__", otherwise "__direct__").
+    /// fall back its outbound according to `fallback` ("direct" -> "__direct__", otherwise "__default__" when supported nodes exist).
     /// If no supported global nodes remain at all, "__default__" also falls back to "__direct__".
     pub fn reconcile_domain_groups(&self) -> usize {
         let nodes = self.nodes.read().unwrap().clone();

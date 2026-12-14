@@ -146,10 +146,10 @@ fn normalize_group(mut g: DomainGroup) -> DomainGroup {
     if g.outbound.is_empty() {
         g.outbound = "__default__".to_string();
     }
-    g.fallback = if g.fallback == "default" {
-        "default".to_string()
-    } else {
+    g.fallback = if g.fallback == "direct" {
         "direct".to_string()
+    } else {
+        "default".to_string()
     };
     let mut d: Vec<String> = g
         .domains
@@ -362,5 +362,28 @@ mod tests {
         }]);
         assert_eq!(rules.match_group("git.corp.example.com"), None);
         assert!(!rules.is_proxy("git.corp.example.com"));
+    }
+
+    #[test]
+    fn test_domain_group_fallback_normalization_defaults_to_default() {
+        let rules = DomainRules::new(vec![
+            DomainGroup {
+                name: "DefaultOnEmpty".into(),
+                outbound: "__default__".into(),
+                domains: vec!["example.com".into()],
+                fallback: "".into(),
+                enabled: true,
+            },
+            DomainGroup {
+                name: "ExplicitDirect".into(),
+                outbound: "__default__".into(),
+                domains: vec!["example.org".into()],
+                fallback: "direct".into(),
+                enabled: true,
+            },
+        ]);
+        let groups = rules.get_groups();
+        assert_eq!(groups[0].fallback, "default");
+        assert_eq!(groups[1].fallback, "direct");
     }
 }

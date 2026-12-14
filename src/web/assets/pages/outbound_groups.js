@@ -268,7 +268,7 @@ async function saveOg() {
   } catch (e) { toast(e.message, 'err'); }
 }
 async function deleteOg(name) {
-  if (!confirm(`确定删除节点组合「${name}」？引用该组合的域名组将自动回退为直连。`)) return;
+  if (!confirm(`确定删除节点组合「${name}」？引用该组合的域名组或 IP 组将按回退策略自动处理。`)) return;
   const list = (STATE.outbound_groups || []).filter(x => x.name !== name);
   try {
     await api('/api/outbound-groups', {method:'POST', body: JSON.stringify({outbound_groups: list})});

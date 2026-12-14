@@ -335,7 +335,7 @@ async function applyDomainSpeedtestNode(domain, nodeTag) {
       name: domain,
       outbound: nodeTag,
       domains: [domain],
-      fallback: 'direct',
+      fallback: 'default',
       enabled: true
     });
     DG_PAGE = 1;
@@ -376,7 +376,7 @@ async function applyDomainSpeedtestNode(domain, nodeTag) {
         name: domain,
         outbound: nodeTag,
         domains: [domain],
-        fallback: 'direct',
+        fallback: 'default',
         enabled: true
       });
       DG_PAGE = 1;
@@ -451,16 +451,17 @@ function buildOutboundOptions(selectedVal) {
   }
   return html;
 }
-function describeOutbound(val) {
+function describeOutbound(val, fallback) {
+  const fbSuffix = fallback === 'direct' ? '回退直连' : '回退默认';
   if (!val || val === '__direct__') return {label: '直连 DIRECT（硬件高速）', cls: 'ok'};
   if (val === '__default__') return {label: '跟随默认节点', cls: 'pri'};
   if (val.startsWith('group:')) {
     const gName = val.slice(6);
     const exists = (STATE.outbound_groups || []).some(g => g.name === gName);
-    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · 回退直连', cls: 'warn'};
+    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · ' + fbSuffix, cls: 'warn'};
   }
   const exists = (STATE.nodes || []).some(n => n.tag === val && n.supported);
-  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · 回退直连', cls: 'warn'};
+  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · ' + fbSuffix, cls: 'warn'};
 }
 function updateDgDirtyUI() {
   const warn = document.getElementById('dg-dirty-warn');
@@ -505,7 +506,7 @@ function renderDomainGroups(s) {
             const idx = paged.start + i;
             const doms = g.domains || [];
             const enabled = g.enabled !== false;
-            const ob = describeOutbound(g.outbound);
+            const ob = describeOutbound(g.outbound, g.fallback);
             const preview = doms.slice(0, 3).join(', ') + (doms.length > 3 ? ` 等 ${doms.length} 个` : '');
             return `
             <tr ${enabled ? '' : 'style="opacity:.65;"'}>
@@ -515,7 +516,7 @@ function renderDomainGroups(s) {
               <td>
                 <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
                   <span class="badge ${ob.cls}">${esc(ob.label)}</span>
-                  <span class="badge">${g.fallback === 'default' ? '回退:默认' : '回退:直连'}</span>
+                  <span class="badge">${g.fallback === 'direct' ? '回退:直连' : '回退:默认'}</span>
                 </div>
               </td>
               <td class="td-ellipsis mono muted" title="${esc(doms.join(', '))}" style="max-width:240px;font-size:12px;">
@@ -543,7 +544,7 @@ function renderDomainGroups(s) {
     const idx = paged.start + i;
     const doms = g.domains || [];
     const enabled = g.enabled !== false;
-    const ob = describeOutbound(g.outbound);
+    const ob = describeOutbound(g.outbound, g.fallback);
     const previewLimit = 6;
     const chips = doms.slice(0, previewLimit).map(d => `<span class="dg-chip" title="${esc(d)}">${esc(d)}</span>`).join('');
     const moreChip = doms.length > previewLimit ? `<span class="dg-chip more">+${doms.length - previewLimit} 个</span>` : '';
@@ -566,7 +567,7 @@ function renderDomainGroups(s) {
         </div>
         <div class="node-line">
           <span class="node-key">回退</span>
-          <span class="badge">${g.fallback === 'default' ? '默认节点' : '直连'}</span>
+          <span class="badge">${g.fallback === 'direct' ? '直连' : '默认节点'}</span>
         </div>
         <div class="dg-chips">
           ${doms.length ? chips + moreChip : '<span class="muted" style="font-size:12px;">暂无域名，点击「编辑」添加</span>'}
@@ -589,14 +590,14 @@ function updateDgEditCount() {
 }
 function openDgModal(idx) {
   const isNew = idx == null || idx < 0;
-  const g = isNew ? {name: '', outbound: '__default__', domains: [], fallback: 'direct'} : STATE.groups[idx];
+  const g = isNew ? {name: '', outbound: '__default__', domains: [], fallback: 'default'} : STATE.groups[idx];
   document.getElementById('modal-dg-title').textContent = isNew ? '新建域名分组' : '编辑域名分组';
   document.getElementById('dg-edit-idx').value = isNew ? '-1' : String(idx);
   document.getElementById('dg-edit-name').value = g.name || '';
   const sel = document.getElementById('dg-edit-outbound');
   sel.innerHTML = buildOutboundOptions(g.outbound || '__default__');
   sel.value = g.outbound || '__default__';
-  document.getElementById('dg-edit-fallback').value = g.fallback === 'default' ? 'default' : 'direct';
+  document.getElementById('dg-edit-fallback').value = g.fallback === 'direct' ? 'direct' : 'default';
   document.getElementById('dg-edit-domains').value = (g.domains || []).join('\n');
   updateDgEditCount();
   openModal('modal-dg');
@@ -606,7 +607,7 @@ function saveDgModal() {
   const name = document.getElementById('dg-edit-name').value.trim();
   if (!name) return toast('请输入分组名称', 'err');
   const outbound = document.getElementById('dg-edit-outbound').value;
-  const fallback = document.getElementById('dg-edit-fallback').value === 'default' ? 'default' : 'direct';
+  const fallback = document.getElementById('dg-edit-fallback').value === 'direct' ? 'direct' : 'default';
   const domains = document.getElementById('dg-edit-domains').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.groups = STATE.groups || [];
   if (idx < 0 || idx >= STATE.groups.length) {
@@ -649,7 +650,7 @@ function addPreset(key) {
   const p = DOMAIN_PRESETS[key];
   if (!p) return;
   STATE.groups = STATE.groups || [];
-  STATE.groups.unshift({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'direct', enabled: true});
+  STATE.groups.unshift({name: p.name, outbound: p.outbound, domains: [...p.domains], fallback: 'default', enabled: true});
   DG_PAGE = 1;
   DOMAIN_GROUPS_DIRTY = true;
   renderDomainGroups(STATE);

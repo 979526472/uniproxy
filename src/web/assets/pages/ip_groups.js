@@ -288,7 +288,7 @@ async function applyIpSpeedtestNode(ip, nodeTag) {
       name: canonicalIp,
       outbound: nodeTag,
       cidrs: [canonicalIp],
-      fallback: 'direct',
+      fallback: 'default',
       enabled: true
     });
     IG_PAGE = 1;
@@ -304,7 +304,7 @@ async function applyIpSpeedtestNode(ip, nodeTag) {
       name: canonicalIp,
       outbound: nodeTag,
       cidrs: [canonicalIp],
-      fallback: 'direct',
+      fallback: 'default',
       enabled: true
     });
     IG_PAGE = 1;
@@ -344,7 +344,7 @@ async function applyIpSpeedtestNode(ip, nodeTag) {
         name: canonicalIp,
         outbound: nodeTag,
         cidrs: [canonicalIp],
-        fallback: 'direct',
+        fallback: 'default',
         enabled: true
       });
       IG_PAGE = 1;
@@ -412,16 +412,17 @@ function buildOutboundOptions(selectedVal) {
   return html;
 }
 
-function describeOutbound(val) {
+function describeOutbound(val, fallback) {
+  const fbSuffix = fallback === 'direct' ? '回退直连' : '回退默认';
   if (!val || val === '__direct__') return {label: '直连 DIRECT（硬件高速）', cls: 'ok'};
   if (val === '__default__') return {label: '跟随默认节点', cls: 'pri'};
   if (val.startsWith('group:')) {
     const gName = val.slice(6);
     const exists = (STATE.outbound_groups || []).some(g => g.name === gName);
-    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · 回退直连', cls: 'warn'};
+    return exists ? {label: '组合: ' + gName, cls: 'pri'} : {label: '组合已失效 · ' + fbSuffix, cls: 'warn'};
   }
   const exists = (STATE.nodes || []).some(n => n.tag === val && n.supported);
-  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · 回退直连', cls: 'warn'};
+  return exists ? {label: '节点: ' + val, cls: 'pri'} : {label: '节点已失效 · ' + fbSuffix, cls: 'warn'};
 }
 
 function isValidIpv4(ip) {
@@ -528,7 +529,7 @@ function renderIpGroups(s) {
             const idx = paged.start + i;
             const cidrs = g.cidrs || [];
             const enabled = g.enabled !== false;
-            const ob = describeOutbound(g.outbound);
+            const ob = describeOutbound(g.outbound, g.fallback);
             const preview = cidrs.slice(0, 3).join(', ') + (cidrs.length > 3 ? ` 等 ${cidrs.length} 条` : '');
             return `
             <tr ${enabled ? '' : 'style="opacity:.65;"'}>
@@ -538,7 +539,7 @@ function renderIpGroups(s) {
               <td>
                 <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
                   <span class="badge ${ob.cls}">${esc(ob.label)}</span>
-                  <span class="badge">${g.fallback === 'default' ? '回退:默认' : '回退:直连'}</span>
+                  <span class="badge">${g.fallback === 'direct' ? '回退:直连' : '回退:默认'}</span>
                 </div>
               </td>
               <td class="td-ellipsis mono muted" title="${esc(cidrs.join(', '))}" style="max-width:240px;font-size:12px;">
@@ -566,7 +567,7 @@ function renderIpGroups(s) {
     const idx = paged.start + i;
     const cidrs = g.cidrs || [];
     const enabled = g.enabled !== false;
-    const ob = describeOutbound(g.outbound);
+    const ob = describeOutbound(g.outbound, g.fallback);
     const previewLimit = 6;
     const chips = cidrs.slice(0, previewLimit).map(c => `<span class="dg-chip" title="${esc(c)}">${esc(c)}</span>`).join('');
     const moreChip = cidrs.length > previewLimit ? `<span class="dg-chip more">+${cidrs.length - previewLimit} 条</span>` : '';
@@ -589,7 +590,7 @@ function renderIpGroups(s) {
         </div>
         <div class="node-line">
           <span class="node-key">回退</span>
-          <span class="badge">${g.fallback === 'default' ? '默认节点' : '直连'}</span>
+          <span class="badge">${g.fallback === 'direct' ? '直连' : '默认节点'}</span>
         </div>
         <div class="dg-chips">
           ${cidrs.length ? chips + moreChip : '<span class="muted" style="font-size:12px;">暂无 CIDR，点击「编辑」添加</span>'}
@@ -628,14 +629,14 @@ function updateIgEditCount() {
 
 function openIgModal(idx) {
   const isNew = idx == null || idx < 0;
-  const g = isNew ? {name: '', outbound: '__default__', cidrs: [], fallback: 'direct'} : STATE.ip_groups[idx];
+  const g = isNew ? {name: '', outbound: '__default__', cidrs: [], fallback: 'default'} : STATE.ip_groups[idx];
   document.getElementById('modal-ig-title').textContent = isNew ? '新建 IP 分组' : '编辑 IP 分组';
   document.getElementById('ig-edit-idx').value = isNew ? '-1' : String(idx);
   document.getElementById('ig-edit-name').value = g.name || '';
   const sel = document.getElementById('ig-edit-outbound');
   sel.innerHTML = buildOutboundOptions(g.outbound || '__default__');
   sel.value = g.outbound || '__default__';
-  document.getElementById('ig-edit-fallback').value = g.fallback === 'default' ? 'default' : 'direct';
+  document.getElementById('ig-edit-fallback').value = g.fallback === 'direct' ? 'direct' : 'default';
   document.getElementById('ig-edit-cidrs').value = (g.cidrs || []).join('\n');
   updateIgEditCount();
   openModal('modal-ig');
@@ -646,7 +647,7 @@ function saveIgModal() {
   const name = document.getElementById('ig-edit-name').value.trim();
   if (!name) return toast('请输入分组名称', 'err');
   const outbound = document.getElementById('ig-edit-outbound').value;
-  const fallback = document.getElementById('ig-edit-fallback').value === 'default' ? 'default' : 'direct';
+  const fallback = document.getElementById('ig-edit-fallback').value === 'direct' ? 'direct' : 'default';
   const cidrs = document.getElementById('ig-edit-cidrs').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   STATE.ip_groups = STATE.ip_groups || [];
   if (idx < 0 || idx >= STATE.ip_groups.length) {
@@ -693,7 +694,7 @@ function addIpPreset(key) {
   const p = IP_PRESETS[key];
   if (!p) return;
   STATE.ip_groups = STATE.ip_groups || [];
-  STATE.ip_groups.unshift({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'direct', enabled: true});
+  STATE.ip_groups.unshift({name: p.name, outbound: p.outbound, cidrs: [...p.cidrs], fallback: 'default', enabled: true});
   IG_PAGE = 1;
   IP_GROUPS_DIRTY = true;
   renderIpGroups(STATE);
