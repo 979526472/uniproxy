@@ -44,12 +44,17 @@
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;">
       <span class="muted" style="font-size:12px;">快速预设：</span>
       <button class="sec sm" onclick="addPreset('google')">+ Google全家桶</button>
+      <button class="sec sm" onclick="addPreset('antigravity')">+ Antigravity</button>
       <button class="sec sm" onclick="addPreset('openai')">+ Openai</button>
       <button class="sec sm" onclick="addPreset('meta')">+ Meta</button>
       <button class="sec sm" onclick="addPreset('x')">+ X</button>
       <button class="sec sm" onclick="addPreset('tiktok')">+ TikTok</button>
       <button class="sec sm" onclick="addPreset('spotify')">+ Spotify</button>
       <button class="sec sm" onclick="addPreset('wikipedia')">+ 维基百科</button>
+      <button class="sec sm" onclick="addPreset('github')">+ GitHub</button>
+      <button class="sec sm" onclick="addPreset('copilot')">+ Microsoft Copilot</button>
+      <button class="sec sm" onclick="addPreset('bing')">+ Bing国际版</button>
+      <button class="sec sm" onclick="addPreset('dev')">+ 开发者常用</button>
     </div>
     <div class="muted" style="font-size:12px;margin-bottom:12px;">
       按序号从上到下后缀匹配（仅需填写二级域名如 <code>openai.com</code>，不支持 IP/CIDR）。命中后代理其 TCP 流量（HTTP/HTTPS/WebSocket 等，UDP/443 QUIC 自动回落 TCP）；未命中或设为直连的流量 100% 走原厂硬件高速通道。

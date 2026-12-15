@@ -446,8 +446,33 @@ mod tests {
             std::str::from_utf8(lookup_asset("/assets/pages/domain_groups.js").unwrap().1).unwrap();
         assert!(dg_js.contains("STATE.groups.unshift("));
         assert!(!dg_js.contains("STATE.groups.push("));
-        assert!(dg_js.contains("fallback: 'default'"));
+        assert!(dg_js.contains("fallback: \"default\""));
+        assert!(!dg_js.contains("fallback: \"direct\""));
         assert!(!dg_js.contains("fallback: 'direct'"));
+        assert!(dg_js.contains("antigravity:"));
+        assert!(dg_js.contains("github:"));
+        assert!(dg_js.contains("copilot:"));
+        assert!(dg_js.contains("bing:"));
+        assert!(dg_js.contains("dev:"));
+        assert!(dg_js.contains("\"aicode.googleapis.com\""));
+        assert!(dg_js.contains("\"daily-cloudcode-pa.googleapis.com\""));
+        assert!(dg_js.contains("\"google\""));
+        assert!(dg_js.contains("\"goog\""));
+        assert!(dg_js.contains("\"gle\""));
+        assert!(dg_js.contains("\"youtube\""));
+        assert!(dg_js.contains("\"githubcopilot.com\""));
+        assert!(dg_js.contains("\"copilot.microsoft.com\""));
+        assert!(dg_js.contains("\"bing\""));
+        assert!(dg_js.contains("\"bing.com\""));
+        assert!(dg_js.contains("\"dev\", \"app\", \"wiki\""));
+
+        let dg_html = render_page("/domain-groups").expect("domain-groups page");
+        assert!(dg_html.contains("<option value=\"default\" selected>"));
+        assert!(dg_html.contains("addPreset('antigravity')"));
+        assert!(dg_html.contains("addPreset('github')"));
+        assert!(dg_html.contains("addPreset('copilot')"));
+        assert!(dg_html.contains("addPreset('bing')"));
+        assert!(dg_html.contains("addPreset('dev')"));
 
         let ig_js =
             std::str::from_utf8(lookup_asset("/assets/pages/ip_groups.js").unwrap().1).unwrap();
@@ -456,8 +481,6 @@ mod tests {
         assert!(ig_js.contains("fallback: 'default'"));
         assert!(!ig_js.contains("fallback: 'direct'"));
 
-        let dg_html = render_page("/domain-groups").expect("domain-groups page");
-        assert!(dg_html.contains("<option value=\"default\" selected>"));
         let ig_html = render_page("/ip-groups").expect("ip-groups page");
         assert!(ig_html.contains("<option value=\"default\" selected>"));
 
