@@ -102,10 +102,24 @@ sudo /opt/uniproxy/uniproxy.sh autostart enable generic_linux
 
 #### 方式 2：从源码编译
 
+支持使用本机默认目标直接编译（适合本机运行，产物位于 `target/release/uniproxy`），也支持使用 `musl` 编译零 `glibc` 依赖的纯静态单文件（便于跨发行版拷贝部署）：
+
 ```bash
-cargo build --release --locked
+# 推荐：编译 musl 静态二进制（以 x86_64 为例）
+rustup target add x86_64-unknown-linux-musl
+sudo apt-get install -y musl-tools
+CC_x86_64_unknown_linux_musl=musl-gcc \
+cargo build --release --locked --target x86_64-unknown-linux-musl
+
+# 或使用默认目标编译（无需安装 musl-tools，产物为 target/release/uniproxy）
+# cargo build --release --locked
+```
+
+将编译产物部署到 `/opt/uniproxy`（如使用默认目标编译，将下方二进制路径替换为 `target/release/uniproxy`）：
+
+```bash
 sudo mkdir -p /opt/uniproxy/devices
-sudo cp target/release/uniproxy scripts/uniproxy.sh /opt/uniproxy/
+sudo cp target/x86_64-unknown-linux-musl/release/uniproxy scripts/uniproxy.sh /opt/uniproxy/
 sudo cp scripts/devices/generic_linux.sh /opt/uniproxy/devices/
 sudo chmod +x /opt/uniproxy/uniproxy /opt/uniproxy/uniproxy.sh
 
