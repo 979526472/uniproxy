@@ -93,13 +93,16 @@ function ipPrefSelectHtml(n) {
     <option value="prefer_v6" ${cur === 'prefer_v6' ? 'selected' : ''}>IP: 优先 v6</option>
   </select>`;
 }
+function describeSpeedtestTarget(val) {
+  if (val === 'cloudflare') return 'Cloudflare (http://cp.cloudflare.com/generate_204)';
+  if (val === 'gstatic') return 'Gstatic (http://www.gstatic.com/generate_204)';
+  return 'Google (https://www.google.com/generate_204)';
+}
 async function onSpeedtestTargetChange(val) {
   try {
     await api('/api/speedtest-target', {method:'POST', body: JSON.stringify({target: val})});
     STATE.speedtest_target = val;
-    toast('测速目标站已切换为 ' + (val === 'cloudflare'
-      ? 'Cloudflare (http://cp.cloudflare.com/generate_204)'
-      : 'Google (http://www.gstatic.com/generate_204)'));
+    toast('测速目标站已切换为 ' + describeSpeedtestTarget(val));
   } catch (e) { toast(e.message, 'err'); }
 }
 function syncNodeToolbar(s) {
@@ -109,7 +112,7 @@ function syncNodeToolbar(s) {
   }
   const targetSel = document.getElementById('speedtest-target-sel');
   if (targetSel && document.activeElement !== targetSel) {
-    targetSel.value = s.speedtest_target === 'cloudflare' ? 'cloudflare' : 'google';
+    targetSel.value = ['google', 'gstatic', 'cloudflare'].includes(s.speedtest_target) ? s.speedtest_target : 'google';
   }
   syncViewModeBtns('node-view-card-btn', 'node-view-list-btn', NODE_VIEW_MODE);
 

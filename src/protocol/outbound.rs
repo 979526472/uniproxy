@@ -403,12 +403,46 @@ impl ProxyStream {
     }
 }
 
-/// End-to-end latency test through any supported proxy node to `cp.cloudflare.com/generate_204`.
+/// Normalize a speedtest target identifier to one of `"google"`, `"gstatic"`, or `"cloudflare"`.
 pub fn normalize_speedtest_target(raw: &str) -> &'static str {
-    if raw.trim().eq_ignore_ascii_case("cloudflare") {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("cloudflare") {
         "cloudflare"
+    } else if s.eq_ignore_ascii_case("gstatic") {
+        "gstatic"
     } else {
         "google"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpeedtestTargetSpec {
+    host: &'static str,
+    port: u16,
+    use_tls: bool,
+    req: &'static [u8],
+}
+
+fn speedtest_target_spec(target_id: &str) -> SpeedtestTargetSpec {
+    match normalize_speedtest_target(target_id) {
+        "cloudflare" => SpeedtestTargetSpec {
+            host: "cp.cloudflare.com",
+            port: 80,
+            use_tls: false,
+            req: b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
+        },
+        "gstatic" => SpeedtestTargetSpec {
+            host: "www.gstatic.com",
+            port: 80,
+            use_tls: false,
+            req: b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
+        },
+        _ => SpeedtestTargetSpec {
+            host: "www.google.com",
+            port: 443,
+            use_tls: true,
+            req: b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n",
+        },
     }
 }
 
@@ -578,34 +612,10 @@ pub async fn test_node_target_latency(
     }
 }
 
-pub async fn test_node_latency_with_target_and_pref(
-    node: &ProxyNode,
-    target_id: &str,
-    global_pref: IpPreference,
-) -> Result<u64, String> {
-    if !node.supported {
-        return Err("unsupported".to_string());
-    }
-    let (host, req): (&str, &[u8]) = match normalize_speedtest_target(target_id) {
-        "cloudflare" => (
-            "cp.cloudflare.com",
-            b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
-        ),
-        _ => (
-            "www.gstatic.com",
-            b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
-        ),
-    };
-    let start = Instant::now();
-    let target = TargetAddr::Domain(host.to_string(), 80);
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(7),
-        ProxyStream::connect_with_pref(node, &target, global_pref),
-    )
-    .await
-    .map_err(|_| "connect timeout".to_string())?
-    .map_err(|e| e.to_string())?;
-
+async fn probe_http_204<S>(stream: &mut S, req: &[u8]) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     stream.write_all(req).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
 
@@ -616,13 +626,47 @@ pub async fn test_node_latency_with_target_and_pref(
         .map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(&resp[..n]).unwrap_or("");
     if is_valid_204_response(text) {
-        Ok(start.elapsed().as_millis() as u64)
+        Ok(())
     } else {
         Err(format!(
             "unexpected resp: {}",
             text.lines().next().unwrap_or("<empty>")
         ))
     }
+}
+
+pub async fn test_node_latency_with_target_and_pref(
+    node: &ProxyNode,
+    target_id: &str,
+    global_pref: IpPreference,
+) -> Result<u64, String> {
+    if !node.supported {
+        return Err("unsupported".to_string());
+    }
+    let spec = speedtest_target_spec(target_id);
+    let start = Instant::now();
+    let target = TargetAddr::Domain(spec.host.to_string(), spec.port);
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(7),
+        ProxyStream::connect_with_pref(node, &target, global_pref),
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if spec.use_tls {
+        let sni = ServerName::try_from(spec.host.to_string())
+            .map_err(|_| "invalid domain for TLS SNI".to_string())?;
+        let connector = TlsConnector::from(shared_tls_config(false));
+        let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(sni, stream))
+            .await
+            .map_err(|_| "tls timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        probe_http_204(&mut tls, spec.req).await?;
+    } else {
+        probe_http_204(&mut stream, spec.req).await?;
+    }
+    Ok(start.elapsed().as_millis() as u64)
 }
 
 #[cfg(test)]
@@ -665,10 +709,77 @@ mod tests {
 
     #[test]
     fn test_normalize_speedtest_target() {
+        assert_eq!(normalize_speedtest_target("google"), "google");
+        assert_eq!(normalize_speedtest_target(" GOOGLE "), "google");
+        assert_eq!(normalize_speedtest_target("gstatic"), "gstatic");
+        assert_eq!(normalize_speedtest_target(" GSTATIC "), "gstatic");
         assert_eq!(normalize_speedtest_target("cloudflare"), "cloudflare");
         assert_eq!(normalize_speedtest_target(" CLOUDFLARE "), "cloudflare");
-        assert_eq!(normalize_speedtest_target("google"), "google");
         assert_eq!(normalize_speedtest_target("anything"), "google");
+    }
+
+    #[test]
+    fn test_speedtest_target_spec() {
+        let g = speedtest_target_spec("google");
+        assert_eq!(g.host, "www.google.com");
+        assert_eq!(g.port, 443);
+        assert!(g.use_tls);
+        assert!(std::str::from_utf8(g.req)
+            .unwrap()
+            .contains("Host: www.google.com"));
+
+        let gs = speedtest_target_spec("gstatic");
+        assert_eq!(gs.host, "www.gstatic.com");
+        assert_eq!(gs.port, 80);
+        assert!(!gs.use_tls);
+        assert!(std::str::from_utf8(gs.req)
+            .unwrap()
+            .contains("Host: www.gstatic.com"));
+
+        let cf = speedtest_target_spec("cloudflare");
+        assert_eq!(cf.host, "cp.cloudflare.com");
+        assert_eq!(cf.port, 80);
+        assert!(!cf.use_tls);
+        assert!(std::str::from_utf8(cf.req)
+            .unwrap()
+            .contains("Host: cp.cloudflare.com"));
+    }
+
+    #[tokio::test]
+    async fn test_probe_http_204_variants() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let n = server.read(&mut buf).await.unwrap();
+            assert!(std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("GET /generate_204 HTTP/1.1"));
+            server
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let spec = speedtest_target_spec("google");
+        assert!(probe_http_204(&mut client, spec.req).await.is_ok());
+        srv.await.unwrap();
+
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = server.read(&mut buf).await.unwrap();
+            server
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let err = probe_http_204(&mut client, spec.req).await.unwrap_err();
+        assert!(err.contains("502 Bad Gateway"));
+        srv.await.unwrap();
+
+        let (mut client, server) = tokio::io::duplex(512);
+        drop(server);
+        let err = probe_http_204(&mut client, spec.req).await.unwrap_err();
+        assert!(!err.is_empty());
     }
 
     #[test]

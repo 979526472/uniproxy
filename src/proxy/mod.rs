@@ -3710,7 +3710,11 @@ mod tests {
         };
         assert_eq!(effective_group_speedtest_target(&g, "google"), "cloudflare");
 
+        g.speedtest_target = "gstatic".into();
+        assert_eq!(effective_group_speedtest_target(&g, "google"), "gstatic");
+
         g.speedtest_target.clear();
+        assert_eq!(effective_group_speedtest_target(&g, "gstatic"), "gstatic");
         assert_eq!(
             effective_group_speedtest_target(&g, "cloudflare"),
             "cloudflare"

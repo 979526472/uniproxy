@@ -13,7 +13,8 @@
           <option value="prefer_v6">IP: 优先 IPv6</option>
         </select>
         <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
-          <option value="google">测速源: Google (http://www.gstatic.com/generate_204)</option>
+          <option value="google">测速源: Google (https://www.google.com/generate_204)</option>
+          <option value="gstatic">测速源: Gstatic (http://www.gstatic.com/generate_204)</option>
           <option value="cloudflare">测速源: Cloudflare (http://cp.cloudflare.com/generate_204)</option>
         </select>
         <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>

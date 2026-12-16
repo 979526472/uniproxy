@@ -17,7 +17,8 @@ function setOgPageSize(sz) {
 }
 function describeOgSpeedtest(val) {
   if (val === 'cloudflare') return 'Cloudflare (http://cp.cloudflare.com/generate_204)';
-  if (val === 'google') return 'Google (http://www.gstatic.com/generate_204)';
+  if (val === 'gstatic') return 'Gstatic (http://www.gstatic.com/generate_204)';
+  if (val === 'google') return 'Google (https://www.google.com/generate_204)';
   return '跟随全局测速源';
 }
 

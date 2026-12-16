@@ -562,7 +562,7 @@ pub struct OutboundGroup {
     /// Subscription ID when dyn_update_trigger == "specific_sub"
     #[serde(default)]
     pub dyn_trigger_sub_id: String,
-    /// Optional speedtest target override for dynamic groups: "" (follow global) | "google" | "cloudflare"
+    /// Optional speedtest target override for dynamic groups: "" (follow global) | "google" | "gstatic" | "cloudflare"
     #[serde(default)]
     pub speedtest_target: String,
     /// "interval" | "daily"
@@ -1470,6 +1470,11 @@ mod tests {
         dyn_cf.speedtest_target = " CLOUDFLARE ".into();
         let norm_cf = normalize_outbound_group(dyn_cf);
         assert_eq!(norm_cf.speedtest_target, "cloudflare");
+
+        let mut dyn_gs = parsed.clone();
+        dyn_gs.speedtest_target = " GSTATIC ".into();
+        let norm_gs = normalize_outbound_group(dyn_gs);
+        assert_eq!(norm_gs.speedtest_target, "gstatic");
 
         let mut dyn_unknown = parsed.clone();
         dyn_unknown.speedtest_target = "custom".into();

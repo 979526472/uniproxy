@@ -353,15 +353,31 @@ mod tests {
         assert!(render_page("/nonexistent").is_none());
 
         let nodes_html = render_page("/nodes").expect("nodes must render");
-        assert!(nodes_html.contains("http://www.gstatic.com/generate_204"));
-        assert!(nodes_html.contains("http://cp.cloudflare.com/generate_204"));
+        let g_pos = nodes_html
+            .find("Google (https://www.google.com/generate_204)")
+            .expect("nodes missing google speedtest");
+        let gs_pos = nodes_html
+            .find("Gstatic (http://www.gstatic.com/generate_204)")
+            .expect("nodes missing gstatic speedtest");
+        let cf_pos = nodes_html
+            .find("Cloudflare (http://cp.cloudflare.com/generate_204)")
+            .expect("nodes missing cloudflare speedtest");
+        assert!(g_pos < gs_pos && gs_pos < cf_pos);
         assert!(nodes_html.contains("id=\"node-pager\""));
         assert!(nodes_html.contains("id=\"btn-test-selected\""));
 
         let og_html = render_page("/outbound-groups").expect("outbound-groups must render");
         assert!(og_html.contains("id=\"og-dyn-speedtest\""));
-        assert!(og_html.contains("http://www.gstatic.com/generate_204"));
-        assert!(og_html.contains("http://cp.cloudflare.com/generate_204"));
+        let og_g_pos = og_html
+            .find("Google (https://www.google.com/generate_204)")
+            .expect("og missing google speedtest");
+        let og_gs_pos = og_html
+            .find("Gstatic (http://www.gstatic.com/generate_204)")
+            .expect("og missing gstatic speedtest");
+        let og_cf_pos = og_html
+            .find("Cloudflare (http://cp.cloudflare.com/generate_204)")
+            .expect("og missing cloudflare speedtest");
+        assert!(og_g_pos < og_gs_pos && og_gs_pos < og_cf_pos);
         assert!(og_html.contains("id=\"og-view-card-btn\""));
         assert!(og_html.contains("id=\"og-view-list-btn\""));
         assert!(og_html.contains("id=\"og-pager\""));
