@@ -1,4 +1,5 @@
 use askama::Template;
+use std::path::Path;
 
 pub const ASSET_VERSION: &str = crate::VERSION;
 
@@ -9,16 +10,47 @@ struct LoginTemplate {
     reset_password_cmd: String,
 }
 
-fn reset_password_command() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let dir_str = dir.to_string_lossy();
-            if !dir_str.is_empty() && dir_str != "/" {
-                return format!("{}/uniproxy.sh reset-password", dir_str);
+fn format_reset_password_cmd(script_path: &Path) -> String {
+    let raw = script_path.to_string_lossy();
+    if raw.chars().any(char::is_whitespace) {
+        format!("\"{}\" reset-password", raw)
+    } else {
+        format!("{} reset-password", raw)
+    }
+}
+
+fn resolve_reset_password_command(exe_path: Option<&Path>, cwd: Option<&Path>) -> String {
+    let exe_dir = exe_path
+        .and_then(Path::parent)
+        .filter(|d| !d.as_os_str().is_empty() && *d != Path::new("/"));
+
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("uniproxy.sh");
+        if candidate.is_file() {
+            return format_reset_password_cmd(&candidate);
+        }
+    }
+
+    if let Some(dir) = cwd.filter(|d| !d.as_os_str().is_empty()) {
+        for rel in ["uniproxy.sh", "scripts/uniproxy.sh"] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return format_reset_password_cmd(&candidate);
             }
         }
     }
-    "/opt/uniproxy/uniproxy.sh reset-password".to_string()
+
+    if let Some(dir) = exe_dir {
+        return format_reset_password_cmd(&dir.join("uniproxy.sh"));
+    }
+
+    "./uniproxy.sh reset-password".to_string()
+}
+
+fn reset_password_command() -> String {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_reset_password_command(exe.as_deref(), cwd.as_deref())
 }
 
 #[derive(Template)]
@@ -325,6 +357,9 @@ mod tests {
 
         let dash_html = render_page("/").expect("dashboard must render");
         for id in [
+            "id=\"st-active-meta\"",
+            "id=\"st-active-addr\"",
+            "id=\"st-conn-meta\"",
             "id=\"st-speed\"",
             "id=\"st-traffic\"",
             "id=\"st-fakeip\"",
@@ -333,6 +368,10 @@ mod tests {
             "id=\"st-rss\"",
             "id=\"st-load\"",
             "id=\"st-sys-uptime\"",
+            "id=\"dash-monitor-card\"",
+            "id=\"mon-tab-topo\"",
+            "id=\"mon-tab-trend\"",
+            "id=\"mon-collapse-btn\"",
             "id=\"chart-wrap-cpu-mem\"",
             "id=\"chart-tip-cpu-mem\"",
             "id=\"chart-wrap-load\"",
@@ -459,6 +498,10 @@ mod tests {
         assert!(dash_js.contains("isRecentConnsFrozenForInteraction"));
         assert!(dash_js.contains("g.selected"));
         assert!(!dash_js.contains("g.selected_tag"));
+        assert!(dash_js.contains("setMonitorTab"));
+        assert!(dash_js.contains("toggleMonitorCollapse"));
+        assert!(dash_js.contains("UniProxy DNS"));
+        assert!(!dash_js.contains("uniproxy DNS"));
 
         let dg_js =
             std::str::from_utf8(lookup_asset("/assets/pages/domain_groups.js").unwrap().1).unwrap();
@@ -507,5 +550,56 @@ mod tests {
         assert!(nodes_js.contains("testSingleNode"));
         assert!(nodes_js.contains("testSelectedNodes"));
         assert!(nodes_js.contains("!PAGER_FORCE_UPDATE"));
+    }
+
+    #[test]
+    fn test_resolve_reset_password_command() {
+        let base =
+            std::env::temp_dir().join(format!("uniproxy_reset_cmd_test_{}", std::process::id()));
+        let exe_dir = base.join("deploy dir");
+        let cwd_dir = base.join("workdir");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(cwd_dir.join("scripts")).unwrap();
+
+        let exe_path = exe_dir.join("uniproxy");
+        let exe_script = exe_dir.join("uniproxy.sh");
+        let cwd_script = cwd_dir.join("uniproxy.sh");
+        let cwd_nested_script = cwd_dir.join("scripts/uniproxy.sh");
+
+        // 1. No script exists: falls back to exe directory path (quoted when containing whitespace).
+        assert_eq!(
+            resolve_reset_password_command(Some(&exe_path), Some(&cwd_dir)),
+            format!("\"{}\" reset-password", exe_script.display())
+        );
+
+        // 2. Fallback when neither exe_path nor cwd is available.
+        assert_eq!(
+            resolve_reset_password_command(None, None),
+            "./uniproxy.sh reset-password"
+        );
+
+        // 3. Script exists under cwd/scripts/uniproxy.sh.
+        std::fs::write(&cwd_nested_script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_reset_password_command(Some(&exe_path), Some(&cwd_dir)),
+            format!("{} reset-password", cwd_nested_script.display())
+        );
+
+        // 4. Script exists directly under cwd/uniproxy.sh (takes precedence over scripts/).
+        std::fs::write(&cwd_script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_reset_password_command(Some(&exe_path), Some(&cwd_dir)),
+            format!("{} reset-password", cwd_script.display())
+        );
+
+        // 5. Script exists alongside binary (highest precedence, quoted for spaces).
+        std::fs::write(&exe_script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_reset_password_command(Some(&exe_path), Some(&cwd_dir)),
+            format!("\"{}\" reset-password", exe_script.display())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

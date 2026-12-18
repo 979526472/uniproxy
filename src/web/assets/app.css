@@ -74,6 +74,8 @@ textarea{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,
 .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;background:var(--card2);border:1px solid var(--border);color:var(--text);}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0;}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok);}
+.dot.proxy{background:var(--accent);box-shadow:0 0 8px var(--accent);}
+.dot.dns{background:var(--info);box-shadow:0 0 8px var(--info);}
 .dot.off{background:var(--warn);}
 
 .nav-wrap{background:var(--bg2);border-bottom:1px solid var(--border);}
@@ -167,7 +169,7 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
 .chart-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;}
 .chart-panel-title{font-weight:600;color:var(--text);}
 .chart-panel-legends{display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--muted);font-variant-numeric:tabular-nums;}
-.chart-box{position:relative;width:100%;height:156px;overflow:hidden;}
+.chart-box{position:relative;width:100%;height:164px;overflow:hidden;}
 .chart-svg{width:100%;height:100%;display:block;}
 .chart-empty{height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;text-align:center;padding:0 8px;}
 .chart-tip{position:absolute;top:4px;left:8px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:3px 8px;font-size:11px;color:var(--text);box-shadow:var(--shadow);pointer-events:none;display:none;font-variant-numeric:tabular-nums;z-index:2;}
@@ -269,6 +271,39 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
   .nav-btn{padding:10px 12px;font-size:13px;}
 }
 
+/* Unified Dashboard Monitor Card (Topology + Resource Trends Tabs) */
+.monitor-card{overflow:hidden;}
+.monitor-card.is-collapsed .monitor-head{margin-bottom:0;}
+.monitor-head{gap:10px;align-items:center;}
+.monitor-head-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;}
+.monitor-tabs{
+  display:inline-flex;align-items:center;gap:3px;padding:3px;
+  border-radius:9px;background:var(--card2);border:1px solid var(--border);
+}
+.monitor-tab{
+  appearance:none;border:0;background:transparent;color:var(--muted);
+  font-size:13px;font-weight:500;padding:5px 12px;border-radius:6px;cursor:pointer;
+  transition:background .15s ease,color .15s ease,box-shadow .15s ease;
+  white-space:nowrap;line-height:1.25;
+}
+.monitor-tab:hover{color:var(--text);background:var(--hover-bg);}
+.monitor-tab.active{
+  background:var(--card);color:var(--text);font-weight:600;
+  box-shadow:0 1px 3px rgba(15,23,42,.10);
+}
+.monitor-meta{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.monitor-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.help-dot{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;border-radius:999px;font-size:11px;font-weight:600;
+  background:var(--card2);border:1px solid var(--border);color:var(--muted);
+  cursor:help;user-select:none;
+}
+.help-dot:hover{color:var(--text);border-color:var(--accent);}
+.monitor-body.is-hidden{display:none;}
+.monitor-pane{display:none;}
+.monitor-pane.active{display:block;}
+
 /* Network Topology Visualization (Browser-rendered SVG + CSS animations) */
 .topo-card{overflow:hidden;}
 .topo-speed-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;background:var(--card2);border:1px solid var(--border);font-variant-numeric:tabular-nums;}
@@ -278,7 +313,7 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
   background-image:radial-gradient(rgba(100,116,139,.22) 1px,transparent 1px);
   background-size:18px 18px;
   overflow-x:auto;overflow-y:hidden;
-  padding:18px 16px;
+  padding:14px 14px;
 }
 [data-theme="dark"] .topo-stage{
   background-color:#0e1729;
@@ -309,14 +344,14 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
   .topo-streak{opacity:0;}
 }
 
-.topo-canvas{position:relative;min-width:1040px;z-index:1;padding:18px 0;}
+.topo-canvas{position:relative;min-width:1080px;z-index:1;padding:18px 0;}
 .topo-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:1;}
 .topo-svg-labels{z-index:3;}
 .topo-grid{
   position:relative;z-index:2;
   display:grid;
   grid-template-columns:minmax(180px,.9fr) minmax(176px,.88fr) minmax(228px,1.12fr) minmax(208px,1.0fr);
-  gap:88px;align-items:stretch;
+  gap:100px;align-items:stretch;
 }
 .topo-col{display:flex;flex-direction:column;gap:12px;min-width:0;}
 .topo-col-app{justify-content:center;}
@@ -342,12 +377,12 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
 .topo-node.is-off:hover{opacity:1;}
 .topo-node.is-hub{
   padding:14px;border-width:1.5px;
-  border-color:var(--ok-border);
-  box-shadow:0 0 0 3px rgba(16,185,129,.10),0 8px 22px rgba(15,23,42,.08);
-}
-.topo-node.is-hub.hub-standby{
   border-color:var(--pri-border);
   box-shadow:0 0 0 3px var(--focus-ring),0 8px 22px rgba(15,23,42,.08);
+}
+.topo-node.is-hub.hub-standby{
+  border-color:var(--border-strong);
+  box-shadow:0 4px 14px rgba(15,23,42,.06);
 }
 .topo-node.is-bypass{
   border-color:var(--ok-border);
@@ -366,18 +401,18 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
 .topo-hub-icon{
   width:38px;height:38px;border-radius:10px;flex-shrink:0;
   display:flex;align-items:center;justify-content:center;
-  background:linear-gradient(135deg,#10b981,#06b6d4);color:#fff;font-weight:700;font-size:16px;
-  box-shadow:0 0 0 0 rgba(16,185,129,.35);
+  background:linear-gradient(135deg,#2563eb,#06b6d4);color:#fff;font-weight:700;font-size:16px;
+  box-shadow:0 0 0 0 rgba(59,130,246,.36);
   animation:topoHubPulse 2.8s ease-out infinite;
 }
 .topo-node.hub-standby .topo-hub-icon{
-  background:linear-gradient(135deg,#3b82f6,#06b6d4);
-  box-shadow:0 0 0 0 rgba(59,130,246,.32);
+  background:linear-gradient(135deg,#64748b,#94a3b8);
+  box-shadow:none;
 }
 @keyframes topoHubPulse{
-  0%{box-shadow:0 0 0 0 rgba(16,185,129,.36);}
-  70%{box-shadow:0 0 0 9px rgba(16,185,129,0);}
-  100%{box-shadow:0 0 0 0 rgba(16,185,129,0);}
+  0%{box-shadow:0 0 0 0 rgba(59,130,246,.36);}
+  70%{box-shadow:0 0 0 9px rgba(59,130,246,0);}
+  100%{box-shadow:0 0 0 0 rgba(59,130,246,0);}
 }
 .topo-hub-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
 .topo-hub-pills{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;padding-top:7px;border-top:1px solid var(--border);}
@@ -404,17 +439,17 @@ tbody tr:hover .copy-mini-btn,.copy-mini-btn:focus-visible{opacity:1;}
 .topo-grp-name{font-weight:500;color:var(--text);flex-shrink:0;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .topo-grp-target{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:right;flex:1;}
 
-.topo-path-base{fill:none;stroke:var(--border-strong);stroke-width:2;stroke-linecap:round;transition:stroke .16s ease,stroke-width .16s ease,opacity .16s ease;}
+.topo-path-base{fill:none;stroke:var(--border-strong);stroke-width:2.4;stroke-linecap:round;transition:stroke .16s ease,stroke-width .16s ease,opacity .16s ease;}
 .topo-path-base.proxy{stroke:var(--pri-border);}
 .topo-path-base.direct{stroke:var(--ok-border);}
 .topo-path-base.dns{stroke:var(--info-border);}
 .topo-path-base.inactive{stroke-dasharray:5 5;opacity:.75;}
-.topo-path-base.is-hi{stroke:var(--accent);stroke-width:2.8;opacity:1;}
-.topo-flow-dash{fill:none;stroke-width:2.4;stroke-linecap:round;stroke-dasharray:7 10;opacity:.92;animation:topoDash var(--flow-dur,2.4s) linear infinite;}
+.topo-path-base.is-hi{stroke:var(--accent);stroke-width:3.2;opacity:1;}
+.topo-flow-dash{fill:none;stroke-width:2.8;stroke-linecap:round;stroke-dasharray:7 10;opacity:.95;animation:topoDash var(--flow-dur,2.4s) linear infinite;}
 .topo-flow-dash.proxy{stroke:var(--accent);}
 .topo-flow-dash.direct{stroke:var(--ok);}
 .topo-flow-dash.dns{stroke:var(--info);}
-.topo-edge-label-bg{fill:var(--card);stroke:var(--border);stroke-width:1.15;opacity:.98;filter:drop-shadow(0 1px 3px rgba(15,23,42,.12));transition:stroke .16s ease;}
+.topo-edge-label-bg{fill:var(--card);stroke:var(--border);stroke-width:1.15;opacity:.92;filter:drop-shadow(0 1px 3px rgba(15,23,42,.12));transition:stroke .16s ease;}
 .topo-edge-label-bg.is-hi{stroke:var(--accent);stroke-width:1.6;}
 .topo-edge-label-bg.direct{stroke:var(--ok-border);}
 .topo-edge-label-bg.dns{stroke:var(--info-border);}

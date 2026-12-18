@@ -7,17 +7,20 @@
     <div class="stat-card">
       <div class="stat-label">默认出站节点</div>
       <div class="stat-val" id="st-active-node" style="font-size:15px;word-break:break-all;">-</div>
-      <div class="stat-sub" id="st-uptime">运行时长: -</div>
+      <div class="stat-sub" id="st-active-meta">-</div>
+      <div class="stat-sub mono" id="st-active-addr" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">-</div>
     </div>
     <div class="stat-card">
       <div class="stat-label">连接统计</div>
       <div class="stat-val"><span id="st-active-conns">0</span> <span class="muted" style="font-size:13px;">活跃</span></div>
       <div class="stat-sub">总计 <span id="st-total-conns">0</span> · 失败 <span id="st-failed-conns">0</span></div>
+      <div class="stat-sub" id="st-conn-meta" style="margin-top:2px;">成功率 - · 规则 -</div>
     </div>
     <div class="stat-card">
-      <div class="stat-label">流量与速率</div>
-      <div class="stat-val" id="st-speed" style="font-size:15px;">↑ 0 B/s · ↓ 0 B/s</div>
-      <div class="stat-sub"><span id="st-traffic">↑ 0 B / ↓ 0 B</span> · Fake-IP: <span id="st-fakeip">0</span></div>
+      <div class="stat-label">代理流量与速率</div>
+      <div class="stat-val" id="st-speed" style="font-size:15px;">↓ 0 B/s · ↑ 0 B/s</div>
+      <div class="stat-sub"><span id="st-traffic">↓ 0 B / ↑ 0 B</span> · Fake-IP: <span id="st-fakeip">0</span></div>
+      <div class="stat-sub" style="margin-top:2px;">仅统计经 UniProxy 转发 · 不含直连旁路</div>
     </div>
     <div class="stat-card">
       <div class="stat-label">系统资源</div>
@@ -27,117 +30,117 @@
     </div>
   </div>
 
-  <div class="card topo-card">
-    <div class="card-head">
-      <div class="card-title">
-        <span>🌐 网络拓扑与分流路径</span>
-        <span class="badge pri" id="topo-mode-badge">探测中...</span>
-        <span class="badge" id="topo-fw-badge">-</span>
-      </div>
-      <div class="card-actions">
-        <span class="topo-speed-pill" id="topo-speed-pill" title="代理实时上下行速率">
-          <span class="val-ok">↓ <span id="topo-down-speed">0 B/s</span></span>
-          <span class="muted">·</span>
-          <span class="val-info">↑ <span id="topo-up-speed">0 B/s</span></span>
-        </span>
-        <button type="button" class="sm sec" id="topo-anim-btn" onclick="toggleTopoAnim()" title="开启或关闭浏览器拓扑流光动效">动效: 开</button>
-      </div>
-    </div>
-    <div class="topo-stage" id="topo-stage">
-      <div class="topo-ambient" aria-hidden="true">
-        <span class="topo-streak s1"></span>
-        <span class="topo-streak s2"></span>
-        <span class="topo-streak s3"></span>
-        <span class="topo-streak s4"></span>
-      </div>
-      <div class="topo-canvas" id="topo-canvas">
-        <svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>
-        <div class="topo-grid" id="topo-grid">
-          <div class="topo-col topo-col-app" id="topo-col-app">
-            <div class="topo-empty">正在读取本机与网络拓扑...</div>
-          </div>
-          <div class="topo-col topo-col-dns" id="topo-col-dns"></div>
-          <div class="topo-col topo-col-engine" id="topo-col-engine"></div>
-          <div class="topo-col topo-col-out" id="topo-col-out"></div>
+  <div class="card monitor-card" id="dash-monitor-card">
+    <div class="card-head monitor-head">
+      <div class="monitor-head-left">
+        <div class="monitor-tabs" role="tablist" aria-label="监控视图切换">
+          <button type="button" class="monitor-tab active" id="mon-tab-topo" role="tab" aria-selected="true" onclick="setMonitorTab('topo')">🌐 网络拓扑</button>
+          <button type="button" class="monitor-tab" id="mon-tab-trend" role="tab" aria-selected="false" onclick="setMonitorTab('trend')">📈 资源趋势</button>
         </div>
-        <svg class="topo-svg topo-svg-labels" id="topo-svg-labels" aria-hidden="true"></svg>
+        <div class="monitor-meta" id="mon-meta-topo">
+          <span class="badge pri" id="topo-mode-badge">探测中...</span>
+          <span class="badge" id="topo-fw-badge">-</span>
+        </div>
+        <div class="monitor-meta" id="mon-meta-trend" style="display:none;">
+          <span class="badge">最近 5 分钟</span>
+          <span class="muted" id="ch-samples" style="font-size:12px;">浏览器本地采样</span>
+          <span class="help-dot" title="仅在打开本页面时由浏览器按预设间隔读取服务端状态并本地绘图；关闭页面或切到后台即停止采集，服务端不常驻后台定时计算，零额外开销。">?</span>
+        </div>
       </div>
-    </div>
-    <div class="topo-foot">
-      <div class="topo-hint" id="topo-hint">说明：仅展示 UniProxy 流量接管链路（WAN / LAN），不含组网、VPN、容器等其他虚拟网卡链路；未命中规则的流量直接走内核直连 / 硬件转发。</div>
-      <div class="topo-foot-meta muted">纯浏览器 SVG 渲染 · 切后台自动暂停</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-head">
-      <div class="card-title">📈 系统资源趋势 <span class="badge">最近 5 分钟</span></div>
-      <div class="chart-head-meta">
-        <span class="muted" id="ch-samples">浏览器本地采样</span>
-        <span class="muted">·</span>
-        <label for="poll-interval-sel" class="muted" style="margin:0;">全局采样频率</label>
-        <select id="poll-interval-sel" onchange="onPollIntervalChange(this.value)" title="面板与全部趋势图自动采样间隔（页面切到后台时自动暂停）" style="width:auto;padding:3px 8px;font-size:12px;border-radius:6px;">
+      <div class="card-actions monitor-actions">
+        <button type="button" class="sm sec" id="topo-anim-btn" onclick="toggleTopoAnim()" title="开启或关闭浏览器拓扑流光动效">动效: 开</button>
+        <select id="poll-interval-sel" class="ctrl-sm" onchange="onPollIntervalChange(this.value)" title="面板与趋势图自动采样间隔（页面切到后台时自动暂停）">
           <option value="1000">1秒刷新</option>
           <option value="2000">2秒刷新</option>
           <option value="5000" selected>5秒刷新</option>
           <option value="10000">10秒刷新</option>
         </select>
+        <button type="button" class="sm sec" id="mon-collapse-btn" aria-expanded="true" onclick="toggleMonitorCollapse()" title="收起或展开监控视图">收起 ▴</button>
       </div>
     </div>
-    <div class="muted" style="font-size:12px;margin-bottom:12px;">
-      仅在打开本页面时由浏览器按预设间隔读取服务端状态并本地绘图；关闭页面或切到后台即停止采集，服务端不常驻后台定时计算，零额外开销。
-    </div>
-    <div class="charts-grid">
-      <div class="chart-panel">
-        <div class="chart-panel-head">
-          <span class="chart-panel-title">CPU 与系统内存</span>
-          <div class="chart-panel-legends">
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--accent);"></span>CPU <b id="ch-cpu-now">-</b></span>
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>内存 <b id="ch-mem-now">-</b></span>
+
+    <div class="monitor-body" id="dash-monitor-body">
+      <div class="monitor-pane active" id="mon-pane-topo" role="tabpanel" aria-labelledby="mon-tab-topo">
+        <div class="topo-stage" id="topo-stage">
+          <div class="topo-ambient" aria-hidden="true">
+            <span class="topo-streak s1"></span>
+            <span class="topo-streak s2"></span>
+            <span class="topo-streak s3"></span>
+            <span class="topo-streak s4"></span>
+          </div>
+          <div class="topo-canvas" id="topo-canvas">
+            <svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>
+            <div class="topo-grid" id="topo-grid">
+              <div class="topo-col topo-col-app" id="topo-col-app">
+                <div class="topo-empty">正在读取本机与网络拓扑...</div>
+              </div>
+              <div class="topo-col topo-col-dns" id="topo-col-dns"></div>
+              <div class="topo-col topo-col-engine" id="topo-col-engine"></div>
+              <div class="topo-col topo-col-out" id="topo-col-out"></div>
+            </div>
+            <svg class="topo-svg topo-svg-labels" id="topo-svg-labels" aria-hidden="true"></svg>
           </div>
         </div>
-        <div class="chart-box">
-          <div id="chart-tip-cpu-mem" class="chart-tip"></div>
-          <div id="chart-wrap-cpu-mem" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+        <div class="topo-foot">
+          <div class="topo-hint" id="topo-hint">说明：仅展示 UniProxy 流量接管链路（WAN / LAN），不含组网、VPN、容器等其他虚拟网卡链路；未命中规则的流量直接走内核直连 / 硬件转发。</div>
+          <div class="topo-foot-meta muted">纯浏览器 SVG 渲染 · 切后台自动暂停</div>
         </div>
       </div>
 
-      <div class="chart-panel">
-        <div class="chart-panel-head">
-          <span class="chart-panel-title">CPU 负载 (1m)</span>
-          <div class="chart-panel-legends">
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--info);"></span>负载 <b id="ch-load-now">-</b></span>
+      <div class="monitor-pane" id="mon-pane-trend" role="tabpanel" aria-labelledby="mon-tab-trend">
+        <div class="charts-grid">
+          <div class="chart-panel">
+            <div class="chart-panel-head">
+              <span class="chart-panel-title">CPU 与系统内存</span>
+              <div class="chart-panel-legends">
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--accent);"></span>CPU <b id="ch-cpu-now">-</b></span>
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>内存 <b id="ch-mem-now">-</b></span>
+              </div>
+            </div>
+            <div class="chart-box">
+              <div id="chart-tip-cpu-mem" class="chart-tip"></div>
+              <div id="chart-wrap-cpu-mem" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+            </div>
           </div>
-        </div>
-        <div class="chart-box">
-          <div id="chart-tip-load" class="chart-tip"></div>
-          <div id="chart-wrap-load" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
-        </div>
-      </div>
 
-      <div class="chart-panel">
-        <div class="chart-panel-head">
-          <span class="chart-panel-title">CPU 温度</span>
-          <div class="chart-panel-legends">
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--warn);"></span>温度 <b id="ch-temp-now">-</b></span>
+          <div class="chart-panel">
+            <div class="chart-panel-head">
+              <span class="chart-panel-title">CPU 负载 (1m)</span>
+              <div class="chart-panel-legends">
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--info);"></span>负载 <b id="ch-load-now">-</b></span>
+              </div>
+            </div>
+            <div class="chart-box">
+              <div id="chart-tip-load" class="chart-tip"></div>
+              <div id="chart-wrap-load" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+            </div>
           </div>
-        </div>
-        <div class="chart-box">
-          <div id="chart-tip-temp" class="chart-tip"></div>
-          <div id="chart-wrap-temp" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
-        </div>
-      </div>
 
-      <div class="chart-panel">
-        <div class="chart-panel-head">
-          <span class="chart-panel-title">进程内存 (uniproxy)</span>
-          <div class="chart-panel-legends">
-            <span class="legend-item"><span class="legend-swatch" style="background:#8b5cf6;"></span>RSS <b id="ch-rss-now">-</b></span>
+          <div class="chart-panel">
+            <div class="chart-panel-head">
+              <span class="chart-panel-title">CPU 温度</span>
+              <div class="chart-panel-legends">
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--warn);"></span>温度 <b id="ch-temp-now">-</b></span>
+              </div>
+            </div>
+            <div class="chart-box">
+              <div id="chart-tip-temp" class="chart-tip"></div>
+              <div id="chart-wrap-temp" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+            </div>
           </div>
-        </div>
-        <div class="chart-box">
-          <div id="chart-tip-rss" class="chart-tip"></div>
-          <div id="chart-wrap-rss" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+
+          <div class="chart-panel">
+            <div class="chart-panel-head">
+              <span class="chart-panel-title">进程内存 (uniproxy)</span>
+              <div class="chart-panel-legends">
+                <span class="legend-item"><span class="legend-swatch" style="background:#8b5cf6;"></span>RSS <b id="ch-rss-now">-</b></span>
+              </div>
+            </div>
+            <div class="chart-box">
+              <div id="chart-tip-rss" class="chart-tip"></div>
+              <div id="chart-wrap-rss" class="chart-empty">正在采集第 1 个采样点，即将生成动态曲线...</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
