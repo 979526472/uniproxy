@@ -1,4 +1,7 @@
 use crate::routing::TproxyCidrRule;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -1276,6 +1279,340 @@ pub fn enable_tproxy(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NetworkInterfaceInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
+    /// "wan" | "lan" | "bridge" | "other"
+    pub role: String,
+    pub up: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
+    pub is_bridge: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bridge_ports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkTopologySnapshot {
+    pub hostname: String,
+    /// "router_zte" | "router_openwrt" | "linux_gateway" | "linux_host"
+    pub device_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
+    /// "gateway" | "host"
+    pub deploy_mode: &'static str,
+    /// "PREROUTING" | "OUTPUT + SO_MARK"
+    pub fw_mode: &'static str,
+    pub ip_forward: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_if: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_ipv4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_tx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_gateway: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_if: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_ipv4: Option<String>,
+    pub lan_clients_count: usize,
+    pub interfaces: Vec<NetworkInterfaceInfo>,
+}
+
+fn read_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "linux".to_string())
+}
+
+pub(crate) fn sanitize_device_model(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let s = cleaned.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("default string")
+        || lower.contains("to be filled")
+        || lower == "system product name"
+        || lower == "none"
+        || lower == "unknown"
+    {
+        return None;
+    }
+    Some(s.chars().take(64).collect())
+}
+
+fn read_device_model() -> Option<String> {
+    for path in [
+        "/proc/device-tree/model",
+        "/sys/firmware/devicetree/base/model",
+        "/sys/devices/virtual/dmi/id/product_name",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Some(model) = sanitize_device_model(&raw) {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
+fn detect_device_kind(is_gateway: bool) -> &'static str {
+    if std::path::Path::new("/Plugin").exists() || std::path::Path::new("/status").exists() {
+        "router_zte"
+    } else if std::path::Path::new("/etc/openwrt_release").exists() {
+        "router_openwrt"
+    } else if is_gateway {
+        "linux_gateway"
+    } else {
+        "linux_host"
+    }
+}
+
+fn read_sysfs_u64(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn parse_route_hex_ipv4(hex: &str) -> Option<Ipv4Addr> {
+    let val = u32::from_str_radix(hex.trim(), 16).ok()?;
+    let ip = Ipv4Addr::from(val.to_ne_bytes());
+    if ip.is_unspecified() {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// Parse `/proc/net/route` to extract the primary default route `(wan_iface, default_gateway)`.
+/// Picks the lowest-metric default route when multiple default routes exist.
+pub(crate) fn parse_proc_net_route_default(content: &str) -> (Option<String>, Option<String>) {
+    let mut best: Option<(u32, String, Option<String>)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        if cols[1] == "00000000" && cols[7] == "00000000" {
+            let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+            let iface = cols[0].to_string();
+            let gw = parse_route_hex_ipv4(cols[2]).map(|ip| ip.to_string());
+            let replace = match &best {
+                None => true,
+                Some((best_metric, _, _)) => metric < *best_metric,
+            };
+            if replace {
+                best = Some((metric, iface, gw));
+            }
+        }
+    }
+    match best {
+        Some((_, iface, gw)) => (Some(iface), gw),
+        None => (None, None),
+    }
+}
+
+/// Parse `/proc/net/arp` to count active neighbor IPv4 devices (non-zero flags and non-zero MAC).
+pub(crate) fn parse_proc_net_arp_count(content: &str, filter_iface: Option<&str>) -> usize {
+    let mut seen = HashSet::new();
+    for line in content.lines().skip(1).take(1024) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let ip = cols[0];
+        let flags = cols[2];
+        let mac = cols[3];
+        let dev = cols[5];
+        if flags == "0x0" || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        if let Some(target_dev) = filter_iface {
+            if dev != target_dev {
+                continue;
+            }
+        }
+        if ip.parse::<Ipv4Addr>().is_ok() {
+            seen.insert(ip.to_string());
+        }
+    }
+    seen.len()
+}
+
+/// Collect primary IPv4 addresses per interface via `libc::getifaddrs` (zero subprocesses).
+fn collect_iface_ipv4_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` initializes `ifap` on success (return 0) and is freed by `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return map;
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is non-null.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            if family == libc::AF_INET {
+                // SAFETY: `ifa_addr` has `AF_INET` family so it points to a `sockaddr_in`.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    // SAFETY: `ifa_name` is a valid NUL-terminated C string.
+                    if let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() {
+                        map.entry(name.to_string())
+                            .or_insert_with(|| ip.to_string());
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `ifap` was returned by `getifaddrs`.
+    unsafe { libc::freeifaddrs(ifap) };
+    map
+}
+
+fn read_iface_speed_mbps(iface_path: &std::path::Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(iface_path.join("speed")).ok()?;
+    let val = raw.trim().parse::<i32>().ok()?;
+    if val > 0 && val <= 400_000 {
+        Some(val as u32)
+    } else {
+        None
+    }
+}
+
+fn read_bridge_ports(iface_path: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(iface_path.join("brif")) else {
+        return Vec::new();
+    };
+    let mut ports: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    ports.sort();
+    ports.truncate(8);
+    ports
+}
+
+/// Collect a lightweight, zero-subprocess snapshot of ONLY the interfaces participating in
+/// UniProxy's traffic takeover path (WAN default route & gateway LAN interface).
+/// Unrelated overlay/virtual NICs (ZeroTier, VPN, Docker, veth, etc.) are intentionally excluded.
+pub fn collect_network_topology(lan_if: Option<&str>) -> NetworkTopologySnapshot {
+    let hostname = read_hostname();
+    let ip_forward = read_ip_forward_enabled();
+    let route_txt = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let (wan_if, default_gateway) = parse_proc_net_route_default(&route_txt);
+    let ipv4_map = collect_iface_ipv4_map();
+
+    let wan_ipv4 = wan_if.as_deref().and_then(|w| ipv4_map.get(w).cloned());
+    let (wan_rx_bytes, wan_tx_bytes) = wan_if
+        .as_deref()
+        .map(|w| {
+            let stats = std::path::Path::new("/sys/class/net")
+                .join(w)
+                .join("statistics");
+            (
+                read_sysfs_u64(&stats.join("rx_bytes")),
+                read_sysfs_u64(&stats.join("tx_bytes")),
+            )
+        })
+        .unwrap_or((None, None));
+
+    let lan_if_owned = lan_if
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let lan_ipv4 = lan_if_owned
+        .as_deref()
+        .and_then(|l| ipv4_map.get(l).cloned())
+        .or_else(|| wan_ipv4.clone());
+
+    let lan_clients_count = if let Some(ref lif) = lan_if_owned {
+        let arp_txt = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+        parse_proc_net_arp_count(&arp_txt, Some(lif.as_str()))
+    } else {
+        0
+    };
+
+    let mut interfaces = Vec::with_capacity(2);
+    let mut push_role_iface = |name: &str, role: &str| {
+        if interfaces
+            .iter()
+            .any(|i: &NetworkInterfaceInfo| i.name == name)
+        {
+            return;
+        }
+        let path = std::path::Path::new("/sys/class/net").join(name);
+        let is_bridge = path.join("bridge").exists();
+        let up = is_iface_up(name);
+        let ipv4 = ipv4_map.get(name).cloned();
+        let speed_mbps = read_iface_speed_mbps(&path);
+        let bridge_ports = if is_bridge {
+            read_bridge_ports(&path)
+        } else {
+            Vec::new()
+        };
+        interfaces.push(NetworkInterfaceInfo {
+            name: name.to_string(),
+            ipv4,
+            role: role.to_string(),
+            up,
+            speed_mbps,
+            is_bridge,
+            bridge_ports,
+        });
+    };
+
+    if let Some(ref w) = wan_if {
+        push_role_iface(w, "wan");
+    }
+    if let Some(ref l) = lan_if_owned {
+        push_role_iface(l, "lan");
+    }
+
+    let is_gateway = lan_if_owned.is_some();
+    let device_kind = detect_device_kind(is_gateway);
+    let device_model = read_device_model();
+    let (deploy_mode, fw_mode) = if is_gateway {
+        ("gateway", "PREROUTING")
+    } else {
+        ("host", "OUTPUT + SO_MARK")
+    };
+
+    NetworkTopologySnapshot {
+        hostname,
+        device_kind,
+        device_model,
+        deploy_mode,
+        fw_mode,
+        ip_forward,
+        wan_if,
+        wan_ipv4,
+        wan_rx_bytes,
+        wan_tx_bytes,
+        default_gateway,
+        lan_if: lan_if_owned,
+        lan_ipv4,
+        lan_clients_count,
+        interfaces,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,5 +1693,81 @@ mod tests {
         assert!(script.contains("meta nfproto ipv6 udp dport 53 reject"));
         assert!(script.contains("ip daddr 198.19.240.0/20 udp dport 443 reject"));
         assert!(script.contains("ip6 daddr 2001:db8::/32 udp dport 443 reject"));
+    }
+
+    #[test]
+    fn test_parse_proc_net_route_default_picks_lowest_metric() {
+        let gw_primary = u32::from_ne_bytes([198, 51, 100, 1]);
+        let gw_backup = u32::from_ne_bytes([203, 0, 113, 1]);
+        let sample = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth1\t00000000\t{:08X}\t0003\t0\t0\t200\t00000000\t0\t0\t0\n\
+             eth0\t00000000\t{:08X}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             br-lan\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+            gw_backup, gw_primary
+        );
+        let (iface, gw) = parse_proc_net_route_default(&sample);
+        assert_eq!(iface.as_deref(), Some("eth0"));
+        assert_eq!(gw.as_deref(), Some("198.51.100.1"));
+
+        // Point-to-point default route (e.g. pppoe-wan with 0.0.0.0 gateway)
+        let pppoe = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     pppoe-wan\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n";
+        let (p_if, p_gw) = parse_proc_net_route_default(pppoe);
+        assert_eq!(p_if.as_deref(), Some("pppoe-wan"));
+        assert_eq!(p_gw, None);
+
+        // Empty / malformed content
+        assert_eq!(parse_proc_net_route_default(""), (None, None));
+    }
+
+    #[test]
+    fn test_parse_proc_net_arp_count_filters_invalid_and_iface() {
+        let sample = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                      192.0.2.10       0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n\
+                      192.0.2.11       0x1         0x2         aa:bb:cc:dd:ee:02     *        br-lan\n\
+                      192.0.2.11       0x1         0x2         aa:bb:cc:dd:ee:02     *        br-lan\n\
+                      192.0.2.12       0x1         0x0         00:00:00:00:00:00     *        br-lan\n\
+                      198.51.100.1     0x1         0x2         aa:bb:cc:dd:ee:03     *        eth0\n";
+        assert_eq!(parse_proc_net_arp_count(sample, Some("br-lan")), 2);
+        assert_eq!(parse_proc_net_arp_count(sample, Some("eth0")), 1);
+        assert_eq!(parse_proc_net_arp_count(sample, None), 3);
+        assert_eq!(parse_proc_net_arp_count("", None), 0);
+    }
+
+    #[test]
+    fn test_sanitize_device_model() {
+        assert_eq!(
+            sanitize_device_model("ZTE SR7410\0\n").as_deref(),
+            Some("ZTE SR7410")
+        );
+        assert_eq!(sanitize_device_model("Default string"), None);
+        assert_eq!(sanitize_device_model("To Be Filled By O.E.M."), None);
+        assert_eq!(sanitize_device_model("   \0 "), None);
+    }
+
+    #[test]
+    fn test_collect_network_topology_modes() {
+        let host = collect_network_topology(None);
+        assert_eq!(host.deploy_mode, "host");
+        assert_eq!(host.fw_mode, "OUTPUT + SO_MARK");
+        assert!(!host.hostname.is_empty());
+        assert_eq!(host.lan_clients_count, 0);
+        // Must only include WAN/LAN takeover interfaces (no ZeroTier/Docker/VPN virtual NICs)
+        assert!(host.interfaces.len() <= 2);
+        assert!(host
+            .interfaces
+            .iter()
+            .all(|i| i.role == "wan" || i.role == "lan"));
+
+        let gw = collect_network_topology(Some("br-lan"));
+        assert_eq!(gw.deploy_mode, "gateway");
+        assert_eq!(gw.fw_mode, "PREROUTING");
+        assert_eq!(gw.lan_if.as_deref(), Some("br-lan"));
+        assert!(gw.interfaces.len() <= 2);
+        assert!(gw
+            .interfaces
+            .iter()
+            .all(|i| i.role == "wan" || i.role == "lan"));
     }
 }

@@ -391,7 +391,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_ip_rules(ip_rules, tcp_v6_port)
             .with_mixed_listen_ip(mixed_listen.ip())
             .with_max_active_conns(profile.max_active_conns)
-            .with_urltest_concurrency(profile.urltest_concurrency),
+            .with_urltest_concurrency(profile.urltest_concurrency)
+            .with_dns_upstream(dns_upstream.to_string()),
         );
         state.set_speedtest_target(&saved_speedtest_target);
         state.set_ip_preference(saved_ip_preference);

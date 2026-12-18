@@ -13,7 +13,10 @@ use crate::routing::{
     collect_invalid_cidrs, find_duplicate_cidrs, find_duplicate_domains, DuplicateCidr,
     DuplicateDomain,
 };
-use crate::sys::{disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled};
+use crate::sys::{
+    collect_network_topology, disable_tproxy, enable_tproxy, is_lan_ipv4, is_tproxy_enabled,
+    NetworkTopologySnapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::atomic::Ordering;
@@ -148,6 +151,18 @@ struct NodeView {
 }
 
 #[derive(Serialize)]
+struct NetworkTopologyView {
+    #[serde(flatten)]
+    net: NetworkTopologySnapshot,
+    dns_port: u16,
+    tcp_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_v6_port: Option<u16>,
+    dns_upstream: String,
+    fakeip_cidr: &'static str,
+}
+
+#[derive(Serialize)]
 struct StatusResponse {
     version: &'static str,
     release_time: &'static str,
@@ -187,15 +202,18 @@ struct StatusResponse {
     total_cidrs: usize,
     logs_capturing: bool,
     recent_conns: Vec<ConnRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_topology: Option<NetworkTopologyView>,
 }
 
-fn parse_status_log_params(raw_path: &str) -> (bool, usize) {
+fn parse_status_query_params(raw_path: &str) -> (bool, usize, bool) {
     let query = match raw_path.split_once('?') {
         Some((_, q)) => q,
-        None => return (false, crate::proxy::MAX_RECENT_CONNS),
+        None => return (false, crate::proxy::MAX_RECENT_CONNS, false),
     };
     let mut with_logs = false;
     let mut limit = crate::proxy::MAX_RECENT_CONNS;
+    let mut with_topo = false;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match k {
@@ -205,10 +223,11 @@ fn parse_status_log_params(raw_path: &str) -> (bool, usize) {
                     limit = n.clamp(1, crate::proxy::MAX_RECENT_CONNS);
                 }
             }
+            "topo" => with_topo = v == "1" || v.eq_ignore_ascii_case("true"),
             _ => {}
         }
     }
-    (with_logs, limit)
+    (with_logs, limit, with_topo)
 }
 
 #[derive(Deserialize)]
@@ -905,7 +924,19 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
             let ip_groups = state.ip_rules.get_groups();
             let duplicate_cidrs = find_duplicate_cidrs(&ip_groups);
             let total_cidrs = state.ip_rules.total_cidrs();
-            let (with_logs, log_limit) = parse_status_log_params(raw_path);
+            let (with_logs, log_limit, with_topo) = parse_status_query_params(raw_path);
+            let network_topology = if with_topo {
+                Some(NetworkTopologyView {
+                    net: collect_network_topology(state.tproxy_lan_if()),
+                    dns_port: state.dns_port,
+                    tcp_port: state.tcp_port,
+                    tcp_v6_port: state.tcp_v6_port,
+                    dns_upstream: state.dns_upstream.clone(),
+                    fakeip_cidr: "198.19.240.0/20",
+                })
+            } else {
+                None
+            };
             let recent: Vec<ConnRecord> = if with_logs {
                 state.renew_conn_capture(log_limit);
                 state
@@ -965,6 +996,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<
                 total_cidrs,
                 logs_capturing,
                 recent_conns: recent,
+                network_topology,
             };
             let json = serde_json::to_vec(&resp).unwrap_or_default();
             write_response(&mut stream, "200 OK", "application/json", &json).await
@@ -2831,5 +2863,49 @@ mod tests {
         assert!(saved_sub.userinfo.is_some());
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_parse_status_query_params() {
+        assert_eq!(
+            parse_status_query_params("/api/status"),
+            (false, crate::proxy::MAX_RECENT_CONNS, false)
+        );
+        assert_eq!(
+            parse_status_query_params("/api/status?topo=1"),
+            (false, crate::proxy::MAX_RECENT_CONNS, true)
+        );
+        assert_eq!(
+            parse_status_query_params("/api/status?topo=1&logs=1&log_limit=20"),
+            (true, 20, true)
+        );
+        assert_eq!(
+            parse_status_query_params("/api/status?topo=true&logs=false&log_limit=9999"),
+            (false, crate::proxy::MAX_RECENT_CONNS, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_status_topology_on_demand() {
+        let state = make_test_state();
+        let sid = state.create_session();
+
+        let req_plain = format!(
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp_plain = send_raw_http(Arc::clone(&state), &req_plain).await;
+        assert!(resp_plain.starts_with("HTTP/1.1 200 OK"));
+        assert!(!resp_plain.contains("\"network_topology\""));
+
+        let req_topo = format!(
+            "GET /api/status?topo=1 HTTP/1.1\r\nHost: localhost\r\nCookie: {}={}\r\n\r\n",
+            SESSION_COOKIE_NAME, sid
+        );
+        let resp_topo = send_raw_http(Arc::clone(&state), &req_topo).await;
+        assert!(resp_topo.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_topo.contains("\"network_topology\""));
+        assert!(resp_topo.contains("\"fakeip_cidr\":\"198.19.240.0/20\""));
+        assert!(resp_topo.contains("\"deploy_mode\""));
     }
 }

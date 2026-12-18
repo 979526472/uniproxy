@@ -413,6 +413,7 @@ function renderDashboard(s) {
     `<span class="val-info">↑ ${fmtSpeed(upRate)}</span> <span class="muted">·</span> <span class="val-ok">↓ ${fmtSpeed(downRate)}</span>`;
   document.getElementById('st-traffic').textContent = `↑ ${fmtBytes(s.bytes_up)} / ↓ ${fmtBytes(s.bytes_down)}`;
   document.getElementById('st-fakeip').textContent = s.fakeip_count;
+  renderNetworkTopology(s, upRate, downRate);
 
   const cpuEl = document.getElementById('st-cpu');
   const cpuTxt = s.sys_cpu_percent != null ? `CPU ${s.sys_cpu_percent.toFixed(1)}%` : 'CPU -';
@@ -593,7 +594,9 @@ function syncConnLimitSelect() {
 }
 
 function getDashboardStatusUrl() {
-  return LOGS_PAUSED ? '/api/status' : `/api/status?logs=1&log_limit=${CONN_LOG_LIMIT}`;
+  return LOGS_PAUSED
+    ? '/api/status?topo=1'
+    : `/api/status?topo=1&logs=1&log_limit=${CONN_LOG_LIMIT}`;
 }
 
 function updateCaptureBadgeUi() {
@@ -771,8 +774,539 @@ function bindRecentConnsInteractionHandlers() {
   });
 }
 
+/* ============================================================
+ * Browser-Rendered Animated Network Topology
+ * Zero server-side animation or background polling; pure SVG/CSS.
+ * ============================================================ */
+const TOPO_ANIM_STORAGE_KEY = 'uniproxy_topo_anim';
+const TOPO_DEFAULT_HINT = '说明：仅展示 UniProxy 流量接管链路（WAN / LAN），不含组网、VPN、容器等其他虚拟网卡链路；未命中规则的流量直接走内核直连 / 硬件转发。';
+let TOPO_ANIM_ENABLED = loadTopoAnimPref();
+let TOPO_LAST_EDGES = [];
+let TOPO_LAST_SVG_SIG = '';
+let TOPO_HOVER_NODE = null;
+let TOPO_RESIZE_OBSERVER = null;
+let TOPO_LAST_FLOW_DUR = '2.6s';
+let PREV_WAN_TRAFFIC_SAMPLE = null;
+
+function calcWanTrafficRates(rxBytes, txBytes) {
+  if (rxBytes == null || txBytes == null) return null;
+  const now = Date.now();
+  let downRate = 0;
+  let upRate = 0;
+  if (PREV_WAN_TRAFFIC_SAMPLE && now > PREV_WAN_TRAFFIC_SAMPLE.ts &&
+      rxBytes >= PREV_WAN_TRAFFIC_SAMPLE.rx && txBytes >= PREV_WAN_TRAFFIC_SAMPLE.tx) {
+    const dtSec = (now - PREV_WAN_TRAFFIC_SAMPLE.ts) / 1000;
+    downRate = (rxBytes - PREV_WAN_TRAFFIC_SAMPLE.rx) / dtSec;
+    upRate = (txBytes - PREV_WAN_TRAFFIC_SAMPLE.tx) / dtSec;
+  }
+  PREV_WAN_TRAFFIC_SAMPLE = {ts: now, rx: rxBytes, tx: txBytes};
+  return {downRate, upRate};
+}
+
+function loadTopoAnimPref() {
+  try {
+    const v = localStorage.getItem(TOPO_ANIM_STORAGE_KEY);
+    if (v === '0') return false;
+    if (v === '1') return true;
+  } catch {}
+  return !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function syncTopoAnimUi() {
+  const stage = document.getElementById('topo-stage');
+  const btn = document.getElementById('topo-anim-btn');
+  const svg = document.getElementById('topo-svg');
+  const active = TOPO_ANIM_ENABLED && !document.hidden;
+  if (stage) stage.classList.toggle('no-anim', !active);
+  if (btn) {
+    btn.textContent = TOPO_ANIM_ENABLED ? '动效: 开' : '动效: 关';
+    btn.className = TOPO_ANIM_ENABLED ? 'sm sec' : 'sm warn';
+  }
+  if (svg && typeof svg.pauseAnimations === 'function') {
+    try {
+      if (active) svg.unpauseAnimations();
+      else svg.pauseAnimations();
+    } catch {}
+  }
+}
+
+function toggleTopoAnim() {
+  TOPO_ANIM_ENABLED = !TOPO_ANIM_ENABLED;
+  try { localStorage.setItem(TOPO_ANIM_STORAGE_KEY, TOPO_ANIM_ENABLED ? '1' : '0'); } catch {}
+  TOPO_LAST_SVG_SIG = '';
+  syncTopoAnimUi();
+  drawTopoSvgEdges(true);
+}
+
+function initTopoControls() {
+  syncTopoAnimUi();
+  document.addEventListener('visibilitychange', syncTopoAnimUi);
+  const canvas = document.getElementById('topo-canvas');
+  if (canvas && typeof ResizeObserver !== 'undefined') {
+    TOPO_RESIZE_OBSERVER = new ResizeObserver(() => {
+      if (!document.hidden && TOPO_LAST_EDGES.length) {
+        TOPO_LAST_SVG_SIG = '';
+        drawTopoSvgEdges(true);
+      }
+    });
+    TOPO_RESIZE_OBSERVER.observe(canvas);
+  }
+  window.addEventListener('resize', () => {
+    if (!document.hidden && TOPO_LAST_EDGES.length) {
+      TOPO_LAST_SVG_SIG = '';
+      drawTopoSvgEdges(true);
+    }
+  });
+}
+
+function fmtSpeedMbps(mbps) {
+  if (!mbps) return '';
+  return mbps >= 1000 ? `${(mbps / 1000).toFixed(mbps % 1000 === 0 ? 0 : 1)}G` : `${mbps}M`;
+}
+
+function topoLatencyBadge(ms) {
+  if (ms == null) return '<span class="badge">未测速</span>';
+  if (ms < 0) return '<span class="badge err">超时</span>';
+  const cls = ms <= 150 ? 'ok' : (ms <= 350 ? 'warn' : 'err');
+  return `<span class="badge ${cls}">${ms} ms</span>`;
+}
+
+function topoNodeHover(el) {
+  TOPO_HOVER_NODE = el ? el.id : null;
+  const hintEl = document.getElementById('topo-hint');
+  if (hintEl) hintEl.textContent = (el && el.dataset && el.dataset.hint) ? el.dataset.hint : TOPO_DEFAULT_HINT;
+  updateTopoHighlight();
+}
+
+function topoNodeLeave() {
+  TOPO_HOVER_NODE = null;
+  const hintEl = document.getElementById('topo-hint');
+  if (hintEl) hintEl.textContent = TOPO_DEFAULT_HINT;
+  updateTopoHighlight();
+}
+
+function updateTopoHighlight() {
+  const svg = document.getElementById('topo-svg');
+  const labelSvg = document.getElementById('topo-svg-labels');
+  if (svg) {
+    svg.querySelectorAll('.topo-path-base').forEach(el => {
+      const from = el.getAttribute('data-from');
+      const to = el.getAttribute('data-to');
+      const hi = Boolean(TOPO_HOVER_NODE && (from === TOPO_HOVER_NODE || to === TOPO_HOVER_NODE));
+      el.classList.toggle('is-hi', hi);
+    });
+  }
+  if (labelSvg) {
+    labelSvg.querySelectorAll('.topo-edge-label-bg').forEach(el => {
+      const from = el.getAttribute('data-from');
+      const to = el.getAttribute('data-to');
+      const hi = Boolean(TOPO_HOVER_NODE && (from === TOPO_HOVER_NODE || to === TOPO_HOVER_NODE));
+      el.classList.toggle('is-hi', hi);
+    });
+  }
+}
+
+function calcFlowDuration(totalBps, activeConns) {
+  if (totalBps >= 5 * 1024 * 1024) return '1.0s';
+  if (totalBps >= 512 * 1024) return '1.4s';
+  if (totalBps >= 32 * 1024) return '1.9s';
+  if (totalBps > 0 || activeConns > 0) return '2.5s';
+  return '4.2s';
+}
+
+function estimateLabelWidth(text) {
+  let w = 12;
+  for (const ch of String(text || '')) {
+    w += ch.charCodeAt(0) > 127 ? 9.6 : 5.7;
+  }
+  return Math.max(40, Math.round(w));
+}
+
+function renderNetworkTopology(s, upRate, downRate) {
+  const appCol = document.getElementById('topo-col-app');
+  const dnsCol = document.getElementById('topo-col-dns');
+  const engineCol = document.getElementById('topo-col-engine');
+  const outCol = document.getElementById('topo-col-out');
+  if (!appCol || !dnsCol || !engineCol || !outCol) return;
+
+  const downEl = document.getElementById('topo-down-speed');
+  const upEl = document.getElementById('topo-up-speed');
+  if (downEl) downEl.textContent = fmtSpeed(downRate);
+  if (upEl) upEl.textContent = fmtSpeed(upRate);
+
+  const topo = s && s.network_topology ? s.network_topology : null;
+  const deployMode = topo ? topo.deploy_mode : 'host';
+  const deviceKind = topo ? (topo.device_kind || 'linux_host') : 'linux_host';
+  const deviceModel = topo && topo.device_model ? topo.device_model : '';
+  const isGateway = deployMode === 'gateway';
+  const isRouter = deviceKind === 'router_zte' || deviceKind === 'router_openwrt';
+  const fwMode = topo ? topo.fw_mode : 'OUTPUT + SO_MARK';
+  const hostname = topo ? topo.hostname : 'linux';
+  const wanIf = topo && topo.wan_if ? topo.wan_if : '';
+  const wanIp = topo && topo.wan_ipv4 ? topo.wan_ipv4 : '';
+  const defaultGw = topo && topo.default_gateway ? topo.default_gateway : '';
+  const lanIf = topo && topo.lan_if ? topo.lan_if : '';
+  const lanIp = topo && topo.lan_ipv4 ? topo.lan_ipv4 : (wanIp || '127.0.0.1');
+  const lanClients = topo ? (topo.lan_clients_count || 0) : 0;
+  const ifaces = topo && Array.isArray(topo.interfaces) ? topo.interfaces : [];
+  const dnsPort = topo ? topo.dns_port : 15353;
+  const tcpPort = topo ? topo.tcp_port : 12345;
+  const tcpV6Port = topo ? topo.tcp_v6_port : null;
+  const dnsUpstream = topo ? topo.dns_upstream : '-';
+  const fakeipCidr = topo ? topo.fakeip_cidr : '198.19.240.0/20';
+
+  const wanRates = topo ? calcWanTrafficRates(topo.wan_rx_bytes, topo.wan_tx_bytes) : null;
+  const wanIfaceObj = ifaces.find(i => i.role === 'wan');
+  const lanIfaceObj = ifaces.find(i => i.role === 'lan');
+
+  const modeBadge = document.getElementById('topo-mode-badge');
+  if (modeBadge) {
+    const modeLabelMap = {
+      router_zte: '路由器 NPU 硬件转发模式',
+      router_openwrt: 'OpenWrt 网关转发模式',
+      linux_gateway: 'Linux 网关转发模式',
+      linux_host: '通用 Linux 本机模式'
+    };
+    modeBadge.textContent = modeLabelMap[deviceKind] || (isGateway ? '网关转发模式' : '通用 Linux 本机模式');
+    modeBadge.className = isGateway ? 'badge ok' : 'badge pri';
+  }
+  const fwBadge = document.getElementById('topo-fw-badge');
+  if (fwBadge) {
+    fwBadge.textContent = isGateway && lanIf ? `${fwMode} · ${lanIf}` : fwMode;
+  }
+
+  const totalBps = (upRate || 0) + (downRate || 0);
+  TOPO_LAST_FLOW_DUR = calcFlowDuration(totalBps, s.active_conns || 0);
+  const stage = document.getElementById('topo-stage');
+  if (stage) stage.style.setProperty('--flow-dur', TOPO_LAST_FLOW_DUR);
+
+  // Build strict WAN/LAN interface chips (never includes ZeroTier/VPN/Docker virtual NICs)
+  const ifaceChipsHtml = ifaces.map(iface => {
+    const roleTag = iface.role === 'wan' ? 'WAN' : 'LAN';
+    const spd = fmtSpeedMbps(iface.speed_mbps);
+    const portsTip = iface.bridge_ports && iface.bridge_ports.length ? ` · 物理端口: ${iface.bridge_ports.join(', ')}` : '';
+    const tip = `${iface.name} (${roleTag})${iface.ipv4 ? ' ' + iface.ipv4 : ''}${spd ? ' ' + spd : ''}${portsTip}`;
+    return `<span class="topo-if-chip ${iface.role}" title="${esc(tip)}">${roleTag} ${esc(iface.name)}${spd ? ' ' + esc(spd) : ''}</span>`;
+  }).join('');
+
+  const appTitle = isGateway ? '局域网设备' : '本机应用';
+  const appIdentity = deviceModel && deviceModel !== hostname ? `${hostname} · ${deviceModel}` : hostname;
+  const appSub = isGateway
+    ? `${lanIf ? esc(lanIf) + ' · ' : ''}${esc(lanIp)}${lanClients > 0 ? ` · ${lanClients} 台在线` : ''}`
+    : `${esc(lanIp)}${wanIf ? ' · ' + esc(wanIf) : ''}`;
+  const bridgePortsLine = isGateway && lanIfaceObj && lanIfaceObj.bridge_ports && lanIfaceObj.bridge_ports.length
+    ? `<div class="topo-node-meta" title="${esc(lanIfaceObj.bridge_ports.join(', '))}">桥接口: ${esc(lanIfaceObj.bridge_ports.slice(0, 4).join(', '))}${lanIfaceObj.bridge_ports.length > 4 ? '…' : ''}</div>`
+    : '';
+
+  const appHint = isGateway
+    ? `局域网设备（${lanIf || 'LAN'}）：仅 UDP 53（透明代理开启时）与目标为 Fake-IP / 代理 CIDR 的 TCP 连接会被防火墙导入 UniProxy；普通直连 IP 直接走路由器原厂转发。`
+    : `本机应用（${appIdentity}）：仅 UDP 53（透明代理开启时）、目标为 Fake-IP / 代理 CIDR 的 TCP 连接及手动配置的混合代理流量进入 UniProxy；其余直连 IP 由内核直接放行。`;
+  const dnsHint = `uniproxy DNS (:${dnsPort})：透明代理开启时接管 UDP 53。命中代理域名返回 ${fakeipCidr} 虚拟 IP 并导向透明代理；直连/未命中域名透传上游 ${dnsUpstream} 返回真实 IP，后续连接走上方直连通道。`;
+  const directTitle = isRouter
+    ? '路由器 NPU / 硬件转发'
+    : (isGateway ? '内核直连转发' : '本机内核直连');
+  const directBadge = isRouter ? '0% CPU' : '0% 代理开销';
+  const directHint = isRouter
+    ? `路由器 NPU / 硬件转发：直连域名解析出的真实 IP 与未命中代理 CIDR 的连接完全不经过 UniProxy 进程，保持原厂硬件加速与 0% 代理 CPU 占用。`
+    : `内核直连放行：直连域名解析出的真实 IP、未命中代理 CIDR 的连接以及 UniProxy 自身带 SO_MARK (0x2334) 的出站流量均由内核直接经 ${wanIf || '默认路由'} 出网，不经过代理转发。`;
+  const tproxyActive = Boolean(s.tproxy_enabled);
+  const mixedActive = Boolean(s.mixed_enabled);
+  const hubActive = Boolean(tproxyActive || mixedActive);
+  const domainGroupCount = (s.groups || []).length;
+  const ipGroupCount = (s.ip_groups || []).length;
+  const hubHint = `UniProxy 代理引擎：透明代理 :${tcpPort}${tcpV6Port ? ' / v6:' + tcpV6Port : ''}（${tproxyActive ? '已开启，仅接管 Fake-IP 与代理 CIDR' : '未开启'}），混合代理 :${s.mixed_port || 2334}（${mixedActive ? '已开启' : '按需关闭'}）。按从上到下首条命中匹配 ${domainGroupCount} 个域名组、${ipGroupCount} 个 IP 组。`;
+
+  const appHtml = `
+    <div class="topo-node" id="topo-n-app" data-hint="${esc(appHint)}" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+      <div class="topo-node-head">
+        <div class="topo-node-title"><span class="dot on"></span><span>${appTitle}</span></div>
+        <span class="badge ${isGateway ? 'ok' : 'pri'}">${isGateway ? 'LAN' : 'HOST'}</span>
+      </div>
+      <div class="topo-node-meta" title="${esc(appIdentity)}">${esc(appIdentity)}</div>
+      <div class="topo-node-sub">${appSub}</div>
+      ${ifaceChipsHtml ? `<div class="topo-if-chips">${ifaceChipsHtml}</div>` : ''}
+      ${bridgePortsLine}
+    </div>
+  `;
+
+  const dnsHtml = `
+    <div class="topo-node clickable ${tproxyActive ? '' : 'is-off'}" id="topo-n-dns" data-hint="${esc(dnsHint)}" onclick="window.location.href='/domain-groups'" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+      <div class="topo-node-head">
+        <div class="topo-node-title"><span class="dot ${tproxyActive ? 'on' : 'off'}"></span><span>uniproxy DNS</span></div>
+        <span class="badge mono">:${dnsPort}</span>
+      </div>
+      <div class="topo-node-sub">
+        <span>Fake-IP <b>${s.fakeip_count || 0}</b></span>
+        <span>·</span>
+        <span class="badge ${tproxyActive ? 'ok' : 'warn'}">${tproxyActive ? '劫持 UDP 53' : '未劫持'}</span>
+      </div>
+      <div class="topo-node-meta">${esc(fakeipCidr)}</div>
+      <div class="topo-node-meta">上游 ${esc(dnsUpstream)}</div>
+    </div>
+  `;
+
+  const wanRateHtml = wanRates
+    ? `<div class="topo-node-sub"><span>${esc(wanIf || 'WAN')} 总速率</span> <span class="val-ok">↓ ${esc(fmtSpeed(wanRates.downRate))}</span> <span class="val-info">↑ ${esc(fmtSpeed(wanRates.upRate))}</span></div>`
+    : `<div class="topo-node-sub"><span>未命中规则直接出网，不经过 UniProxy</span></div>`;
+
+  const engineHtml = `
+    <div class="topo-node is-bypass" id="topo-n-direct" data-hint="${esc(directHint)}" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+      <div class="topo-node-head">
+        <div class="topo-node-title"><span class="dot on"></span><span>${directTitle}</span></div>
+        <span class="badge ok">${directBadge}</span>
+      </div>
+      ${wanRateHtml}
+      <div class="topo-node-meta">不经过 UniProxy · 直连域名 / 直连 IP</div>
+    </div>
+
+    <div class="topo-node is-hub ${hubActive ? '' : 'hub-standby'}" id="topo-n-tproxy" data-hint="${esc(hubHint)}" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+      <div class="topo-hub-row">
+        <div class="topo-hub-icon">U</div>
+        <div class="topo-hub-main">
+          <div class="topo-node-head">
+            <div class="topo-node-title">UniProxy 透明/混合代理</div>
+            <span class="badge mono">${esc(s.version || '')}</span>
+          </div>
+          <div class="topo-node-sub">
+            <span class="badge ${tproxyActive ? 'ok' : 'warn'}">TProxy :${tcpPort}${tproxyActive ? ' 开' : ' 关'}</span>
+            <span class="badge ${mixedActive ? 'pri' : ''}">Mixed :${s.mixed_port || 2334}${mixedActive ? ' 开' : ' 关'}</span>
+          </div>
+        </div>
+      </div>
+      <div class="topo-hub-pills">
+        <span class="topo-mini-pill">活跃 <b>${s.active_conns || 0}</b></span>
+        <span class="topo-mini-pill">域名组 <b>${domainGroupCount}</b> (${s.total_domains || 0})</span>
+        <span class="topo-mini-pill">IP组 <b>${ipGroupCount}</b> (${s.total_cidrs || 0})</span>
+        <span class="topo-mini-pill">代理 <b>↓${esc(fmtSpeed(downRate))} / ↑${esc(fmtSpeed(upRate))}</b></span>
+      </div>
+    </div>
+  `;
+
+  const nodes = Array.isArray(s.nodes) ? s.nodes : [];
+  const activeNode = nodes.find(n => n.tag === s.active_node_tag) || null;
+  const activeProto = activeNode
+    ? `${activeNode.protocol.toUpperCase()}${activeNode.transport && activeNode.transport !== 'tcp' ? '·' + activeNode.transport : ''}`
+    : '未选择';
+  const defaultHint = activeNode
+    ? `默认代理出站：${activeNode.tag}（${activeProto}，${activeNode.server}:${activeNode.port}），承接所有命中代理规则并指向默认出站的流量。`
+    : '默认代理出站：当前尚未选择可用节点，请前往“节点管理”导入并启用节点。';
+
+  const outGroups = Array.isArray(s.outbound_groups) ? s.outbound_groups : [];
+  const groupsRowsHtml = outGroups.slice(0, 3).map(g => {
+    const selTag = g.selected_tag || '未选定';
+    const selNode = nodes.find(n => n.tag === selTag);
+    const msTxt = selNode && selNode.latency_ms != null && selNode.latency_ms >= 0 ? ` (${selNode.latency_ms}ms)` : '';
+    return `
+      <div class="topo-grp-row">
+        <span class="topo-grp-name" title="${esc(g.name)}">${esc(g.name)}</span>
+        <span class="topo-grp-target" title="${esc(selTag)}">→ ${esc(selTag)}${esc(msTxt)}</span>
+      </div>
+    `;
+  }).join('');
+  const groupsHint = `策略出站分组：共 ${outGroups.length} 个命名出站分组，可在域名分组或 IP 分组中定向指定。`;
+
+  const wanSpd = wanIfaceObj ? fmtSpeedMbps(wanIfaceObj.speed_mbps) : '';
+  const wanLabel = wanIf ? `${wanIf}${wanSpd ? ' · ' + wanSpd : ''}${wanIp ? ' · ' + wanIp : ''}` : (wanIp || '默认路由');
+  const wanHint = `WAN 直连出口（${wanIf || '默认路由'}）：承接内核直连与原厂硬件转发的互联网流量，同时也是 UniProxy 代理隧道加密封装后的底层物理出口。`;
+
+  const outHtml = `
+    <div class="topo-node clickable" id="topo-n-wan" data-hint="${esc(wanHint)}" onclick="window.location.href='/ip-groups'" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+      <div class="topo-node-head">
+        <div class="topo-node-title"><span class="dot on"></span><span>WAN / 互联网直连</span></div>
+        <span class="badge ok">Direct</span>
+      </div>
+      <div class="topo-node-sub"><span class="mono">${esc(wanLabel)}</span></div>
+      <div class="topo-node-meta">${defaultGw ? `网关 ${esc(defaultGw)} · ` : ''}DNS ${esc(dnsUpstream)}</div>
+    </div>
+
+    <div class="topo-out-proxy">
+      <div class="topo-node clickable ${activeNode ? '' : 'is-off'}" id="topo-n-default" data-hint="${esc(defaultHint)}" onclick="window.location.href='/nodes'" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+        <div class="topo-node-head">
+          <div class="topo-node-title"><span class="dot ${activeNode ? 'on' : 'off'}"></span><span>默认代理出站</span></div>
+          ${activeNode ? topoLatencyBadge(activeNode.latency_ms) : '<span class="badge warn">无节点</span>'}
+        </div>
+        <div class="topo-node-sub">
+          <b style="color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px;" title="${esc(s.active_node_tag || '')}">${esc(s.active_node_tag || '未选择节点')}</b>
+          <span class="badge">${esc(activeProto)}</span>
+        </div>
+        ${activeNode ? `<div class="topo-node-meta" title="${esc(activeNode.server + ':' + activeNode.port)}">${esc(activeNode.server)}:${activeNode.port}</div>` : ''}
+      </div>
+
+      ${outGroups.length > 0 ? `
+      <div class="topo-node clickable" id="topo-n-groups" data-hint="${esc(groupsHint)}" onclick="window.location.href='/outbound-groups'" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+        <div class="topo-node-head">
+          <div class="topo-node-title"><span class="dot on"></span><span>策略出站分组</span></div>
+          <span class="badge pri">${outGroups.length} 组</span>
+        </div>
+        <div class="topo-grp-list">
+          ${groupsRowsHtml}
+          ${outGroups.length > 3 ? `<div class="topo-node-sub" style="justify-content:flex-end;">+${outGroups.length - 3} 个更多分组</div>` : ''}
+        </div>
+      </div>` : ''}
+    </div>
+  `;
+
+  appCol.innerHTML = appHtml;
+  dnsCol.innerHTML = dnsHtml;
+  engineCol.innerHTML = engineHtml;
+  outCol.innerHTML = outHtml;
+
+  const appToProxyLabel = tproxyActive && mixedActive
+    ? `Fake-IP / 代理 CIDR · 手动 :${s.mixed_port || 2334}`
+    : (tproxyActive ? 'Fake-IP / 代理 CIDR (TCP)' : (mixedActive ? `手动代理 :${s.mixed_port || 2334}` : '透明代理未开启'));
+
+  const edges = [
+    // APP -> Direct bypass (top corridor above DNS)
+    {from: 'topo-n-app', to: 'topo-n-direct', fromAnchor: 'top', toAnchor: 'top', arc: 'top', active: true, kind: 'direct', label: '直连 IP', labelDy: 0},
+    // APP -> DNS (middle horizontal)
+    {from: 'topo-n-app', to: 'topo-n-dns', fromAnchor: 'mid', toAnchor: 'mid', arc: null, active: tproxyActive, kind: 'dns', label: 'UDP 53', labelDy: 0},
+    // APP -> UniProxy TProxy / Mixed (bottom corridor below DNS)
+    {from: 'topo-n-app', to: 'topo-n-tproxy', fromAnchor: 'bottom', toAnchor: 'low', arc: 'bottom', active: hubActive, kind: 'proxy', label: appToProxyLabel, labelDy: 0},
+    // DNS -> Direct (direct domains -> real IP)
+    {from: 'topo-n-dns', to: 'topo-n-direct', fromAnchor: 'top', toAnchor: 'low', arc: null, active: tproxyActive, kind: 'direct', label: '直连域名 → 真实IP', labelDy: -6},
+    // DNS -> TProxy (proxy domains -> Fake-IP)
+    {from: 'topo-n-dns', to: 'topo-n-tproxy', fromAnchor: 'low', toAnchor: 'high', arc: null, active: tproxyActive, kind: 'proxy', label: '代理域名 → Fake-IP', labelDy: 6},
+    // Direct -> WAN
+    {from: 'topo-n-direct', to: 'topo-n-wan', fromAnchor: 'mid', toAnchor: 'mid', arc: null, active: true, kind: 'direct', label: '直连出网', labelDy: 0},
+    // TProxy -> Default Proxy Outbound
+    {from: 'topo-n-tproxy', to: 'topo-n-default', fromAnchor: 'mid', toAnchor: 'mid', arc: null, active: Boolean(activeNode && hubActive), kind: 'proxy', label: '加密转发', labelDy: 0}
+  ];
+  if (outGroups.length > 0) {
+    edges.push({from: 'topo-n-tproxy', to: 'topo-n-groups', fromAnchor: 'low', toAnchor: 'mid', arc: null, active: hubActive, kind: 'proxy', label: '分组分流', labelDy: 0});
+  }
+  TOPO_LAST_EDGES = edges;
+  requestAnimationFrame(() => drawTopoSvgEdges(false));
+}
+
+function anchorY(rect, anchor, topOffset) {
+  if (anchor === 'high') return rect.top + Math.min(22, rect.height * 0.2) - topOffset;
+  if (anchor === 'low') return rect.bottom - Math.min(20, rect.height * 0.2) - topOffset;
+  if (anchor === 'top') return rect.top + rect.height * 0.26 - topOffset;
+  if (anchor === 'bottom') return rect.top + rect.height * 0.74 - topOffset;
+  return rect.top + rect.height * 0.5 - topOffset;
+}
+
+function drawTopoSvgEdges(force) {
+  const canvas = document.getElementById('topo-canvas');
+  const svg = document.getElementById('topo-svg');
+  const labelSvg = document.getElementById('topo-svg-labels');
+  if (!canvas || !svg || !TOPO_LAST_EDGES.length) return;
+
+  const cRect = canvas.getBoundingClientRect();
+  if (cRect.width <= 0 || cRect.height <= 0) return;
+
+  const dnsEl = document.getElementById('topo-n-dns');
+  const dnsRect = dnsEl ? dnsEl.getBoundingClientRect() : null;
+
+  const geom = [];
+  for (const e of TOPO_LAST_EDGES) {
+    const a = document.getElementById(e.from);
+    const b = document.getElementById(e.to);
+    if (!a || !b) continue;
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    const x1 = Math.round((ra.right - cRect.left) * 10) / 10;
+    const y1 = Math.round(anchorY(ra, e.fromAnchor, cRect.top) * 10) / 10;
+    const x2 = Math.round((rb.left - cRect.left) * 10) / 10;
+    const y2 = Math.round(anchorY(rb, e.toAnchor, cRect.top) * 10) / 10;
+    geom.push({...e, x1, y1, x2, y2});
+  }
+
+  const sig = `${Math.round(cRect.width)}x${Math.round(cRect.height)}|${TOPO_ANIM_ENABLED ? 1 : 0}|` +
+    geom.map(g => `${g.from}-${g.to}:${g.active ? 1 : 0}:${g.label}:${g.x1},${g.y1},${g.x2},${g.y2}`).join(';');
+  if (!force && sig === TOPO_LAST_SVG_SIG) {
+    updateTopoHighlight();
+    return;
+  }
+  TOPO_LAST_SVG_SIG = sig;
+
+  const W = Math.ceil(cRect.width);
+  const H = Math.ceil(cRect.height);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  if (labelSvg) labelSvg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+
+  let defs = `
+    <filter id="topo-glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  `;
+  let paths = '';
+  let particles = '';
+  let labels = '';
+
+  geom.forEach((g, idx) => {
+    let d = '';
+    let lx = (g.x1 + g.x2) / 2;
+    let ly = (g.y1 + g.y2) / 2;
+
+    if (g.arc === 'top') {
+      const topLimit = dnsRect ? (dnsRect.top - cRect.top - 22) : (Math.min(g.y1, g.y2) - 24);
+      const yCorridor = Math.max(12, Math.min(g.y2, topLimit));
+      const c1x = g.x1 + (g.x2 - g.x1) * 0.28;
+      const c2x = g.x1 + (g.x2 - g.x1) * 0.72;
+      d = `M ${g.x1} ${g.y1} C ${c1x.toFixed(1)} ${yCorridor.toFixed(1)}, ${c2x.toFixed(1)} ${yCorridor.toFixed(1)}, ${g.x2} ${g.y2}`;
+      // Cubic bezier point at t=0.5
+      lx = 0.125 * g.x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * g.x2;
+      ly = 0.125 * g.y1 + 0.75 * yCorridor + 0.125 * g.y2;
+    } else if (g.arc === 'bottom') {
+      const botLimit = dnsRect ? (dnsRect.bottom - cRect.top + 30) : (Math.max(g.y1, g.y2) + 28);
+      const yCorridor = Math.min(H - 12, Math.max(g.y2 + 12, botLimit));
+      const c1x = g.x1 + (g.x2 - g.x1) * 0.28;
+      const c2x = g.x1 + (g.x2 - g.x1) * 0.72;
+      d = `M ${g.x1} ${g.y1} C ${c1x.toFixed(1)} ${yCorridor.toFixed(1)}, ${c2x.toFixed(1)} ${yCorridor.toFixed(1)}, ${g.x2} ${g.y2}`;
+      lx = 0.125 * g.x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * g.x2;
+      ly = 0.125 * g.y1 + 0.75 * yCorridor + 0.125 * g.y2;
+    } else {
+      const dx = Math.max(24, (g.x2 - g.x1) * 0.5);
+      d = `M ${g.x1} ${g.y1} C ${(g.x1 + dx).toFixed(1)} ${g.y1}, ${(g.x2 - dx).toFixed(1)} ${g.y2}, ${g.x2} ${g.y2}`;
+    }
+
+    const pid = `topo-p-${idx}`;
+    const dotColor = g.kind === 'direct' ? 'var(--ok)' : (g.kind === 'dns' ? 'var(--info)' : 'var(--accent)');
+    paths += `<path id="${pid}" class="topo-path-base ${g.kind} ${g.active ? '' : 'inactive'}" data-from="${g.from}" data-to="${g.to}" d="${d}"/>`;
+    if (g.active && TOPO_ANIM_ENABLED) {
+      paths += `<path class="topo-flow-dash ${g.kind}" d="${d}"/>`;
+      const durNum = parseFloat(TOPO_LAST_FLOW_DUR) || 2.5;
+      const dotDur = (durNum + (idx % 3) * 0.35).toFixed(2) + 's';
+      const begin = ((idx * 0.38) % 2.1).toFixed(2) + 's';
+      particles += `
+        <circle r="3.6" fill="${dotColor}" filter="url(#topo-glow)" opacity="0.96">
+          <animateMotion dur="${dotDur}" begin="${begin}" repeatCount="indefinite" rotate="auto">
+            <mpath href="#${pid}"/>
+          </animateMotion>
+        </circle>
+      `;
+    }
+    if (g.label) {
+      const lw = estimateLabelWidth(g.label);
+      const lh = 19;
+      const lyAdj = ly + (g.labelDy || 0);
+      const rx = (lx - lw / 2).toFixed(1);
+      const ry = (lyAdj - lh / 2).toFixed(1);
+      const standbyCls = g.active ? '' : 'standby';
+      labels += `
+        <g class="topo-edge-label">
+          <rect class="topo-edge-label-bg ${g.kind} ${standbyCls}" data-from="${g.from}" data-to="${g.to}" x="${rx}" y="${ry}" width="${lw}" height="${lh}" rx="9.5"/>
+          <text class="topo-edge-label-txt ${g.kind}" x="${lx.toFixed(1)}" y="${(lyAdj + 3.5).toFixed(1)}" text-anchor="middle">${esc(g.label)}</text>
+        </g>
+      `;
+    }
+  });
+
+  svg.innerHTML = `<defs>${defs}</defs>${paths}${particles}`;
+  if (labelSvg) {
+    labelSvg.innerHTML = labels;
+  } else {
+    svg.innerHTML += labels;
+  }
+  updateTopoHighlight();
+  syncTopoAnimUi();
+}
+
 loadMetricsHistory();
 loadBrowserLogs();
+initTopoControls();
 renderResourceChart();
 syncConnLimitSelect();
 clearAutofilledConnFilters();

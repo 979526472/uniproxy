@@ -27,6 +27,48 @@
     </div>
   </div>
 
+  <div class="card topo-card">
+    <div class="card-head">
+      <div class="card-title">
+        <span>🌐 网络拓扑与分流路径</span>
+        <span class="badge pri" id="topo-mode-badge">探测中...</span>
+        <span class="badge" id="topo-fw-badge">-</span>
+      </div>
+      <div class="card-actions">
+        <span class="topo-speed-pill" id="topo-speed-pill" title="代理实时上下行速率">
+          <span class="val-ok">↓ <span id="topo-down-speed">0 B/s</span></span>
+          <span class="muted">·</span>
+          <span class="val-info">↑ <span id="topo-up-speed">0 B/s</span></span>
+        </span>
+        <button type="button" class="sm sec" id="topo-anim-btn" onclick="toggleTopoAnim()" title="开启或关闭浏览器拓扑流光动效">动效: 开</button>
+      </div>
+    </div>
+    <div class="topo-stage" id="topo-stage">
+      <div class="topo-ambient" aria-hidden="true">
+        <span class="topo-streak s1"></span>
+        <span class="topo-streak s2"></span>
+        <span class="topo-streak s3"></span>
+        <span class="topo-streak s4"></span>
+      </div>
+      <div class="topo-canvas" id="topo-canvas">
+        <svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>
+        <div class="topo-grid" id="topo-grid">
+          <div class="topo-col topo-col-app" id="topo-col-app">
+            <div class="topo-empty">正在读取本机与网络拓扑...</div>
+          </div>
+          <div class="topo-col topo-col-dns" id="topo-col-dns"></div>
+          <div class="topo-col topo-col-engine" id="topo-col-engine"></div>
+          <div class="topo-col topo-col-out" id="topo-col-out"></div>
+        </div>
+        <svg class="topo-svg topo-svg-labels" id="topo-svg-labels" aria-hidden="true"></svg>
+      </div>
+    </div>
+    <div class="topo-foot">
+      <div class="topo-hint" id="topo-hint">说明：仅展示 UniProxy 流量接管链路（WAN / LAN），不含组网、VPN、容器等其他虚拟网卡链路；未命中规则的流量直接走内核直连 / 硬件转发。</div>
+      <div class="topo-foot-meta muted">纯浏览器 SVG 渲染 · 切后台自动暂停</div>
+    </div>
+  </div>
+
   <div class="card">
     <div class="card-head">
       <div class="card-title">📈 系统资源趋势 <span class="badge">最近 5 分钟</span></div>

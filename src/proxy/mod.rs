@@ -179,6 +179,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub lan_if: String,
     pub dns_port: u16,
+    pub dns_upstream: String,
     pub tcp_port: u16,
     pub tcp_v6_port: Option<u16>,
     pub mixed_listen_ip: std::net::IpAddr,
@@ -274,6 +275,7 @@ impl AppState {
             started_at: Instant::now(),
             lan_if,
             dns_port,
+            dns_upstream: crate::sys::DEFAULT_DNS_UPSTREAM.to_string(),
             tcp_port,
             tcp_v6_port: None,
             mixed_listen_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -330,6 +332,13 @@ impl AppState {
 
     pub fn with_urltest_concurrency(mut self, concurrency: usize) -> Self {
         self.urltest_concurrency = concurrency.max(1);
+        self
+    }
+
+    pub fn with_dns_upstream(mut self, upstream: String) -> Self {
+        if !upstream.trim().is_empty() {
+            self.dns_upstream = upstream;
+        }
         self
     }
 
