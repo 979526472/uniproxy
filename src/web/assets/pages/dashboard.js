@@ -1101,6 +1101,7 @@ function renderNetworkTopology(s, upRate, downRate) {
   const wanIf = topo && topo.wan_if ? topo.wan_if : '';
   const wanIp = topo && topo.wan_ipv4 ? topo.wan_ipv4 : '';
   const defaultGw = topo && topo.default_gateway ? topo.default_gateway : '';
+  const defaultGwV6 = topo && topo.default_gateway_v6 ? topo.default_gateway_v6 : '';
   const lanIf = topo && topo.lan_if ? topo.lan_if : '';
   const lanIp = topo && topo.lan_ipv4 ? topo.lan_ipv4 : (wanIp || '127.0.0.1');
   const lanClients = topo ? (topo.lan_clients_count || 0) : 0;
@@ -1109,6 +1110,7 @@ function renderNetworkTopology(s, upRate, downRate) {
   const tcpPort = topo ? topo.tcp_port : 12345;
   const tcpV6Port = topo ? topo.tcp_v6_port : null;
   const dnsUpstream = topo ? topo.dns_upstream : '-';
+  const dnsUpstreamV6 = topo && topo.dns_upstream_v6 ? topo.dns_upstream_v6 : '';
   const fakeipCidr = topo ? topo.fakeip_cidr : '198.19.240.0/20';
 
   const wanRates = topo ? calcWanTrafficRates(topo.wan_rx_bytes, topo.wan_tx_bytes) : null;
@@ -1221,7 +1223,6 @@ function renderNetworkTopology(s, upRate, downRate) {
         <div class="topo-hub-main">
           <div class="topo-node-head">
             <div class="topo-node-title">UniProxy 透明/混合代理</div>
-            <span class="badge mono">${esc(s.version || '')}</span>
           </div>
           <div class="topo-node-sub">
             <span class="badge ${tproxyActive ? 'ok' : 'warn'}">TProxy :${tcpPort}${tproxyActive ? ' 开' : ' 关'}</span>
@@ -1268,14 +1269,25 @@ function renderNetworkTopology(s, upRate, downRate) {
   const wanLabel = wanIf ? `${wanIf}${wanSpd ? ' · ' + wanSpd : ''}${wanIp ? ' · ' + wanIp : ''}` : (wanIp || '默认路由');
   const wanHint = `WAN 直连出口（${wanIf || '默认路由'}）：承接内核直连与原厂硬件转发的互联网流量，同时也是 UniProxy 代理隧道加密封装后的底层物理出口。`;
 
+  const gwParts = [];
+  if (defaultGw) gwParts.push(defaultGw);
+  if (defaultGwV6) gwParts.push(defaultGwV6);
+  const gwText = gwParts.length ? gwParts.join(' / ') : '';
+
+  const dnsParts = [];
+  if (dnsUpstream && dnsUpstream !== '-') dnsParts.push(dnsUpstream);
+  if (dnsUpstreamV6 && !dnsUpstream.includes(dnsUpstreamV6)) dnsParts.push(dnsUpstreamV6);
+  const dnsText = dnsParts.length ? dnsParts.join(' / ') : '-';
+
   const outHtml = `
-    <div class="topo-node clickable" id="topo-n-wan" data-hint="${esc(wanHint)}" onclick="window.location.href='/ip-groups'" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
+    <div class="topo-node" id="topo-n-wan" data-hint="${esc(wanHint)}" onmouseenter="topoNodeHover(this)" onmouseleave="topoNodeLeave()">
       <div class="topo-node-head">
         <div class="topo-node-title"><span class="dot on"></span><span>WAN / 互联网直连</span></div>
         <span class="badge ok">Direct</span>
       </div>
       <div class="topo-node-sub"><span class="mono">${esc(wanLabel)}</span></div>
-      <div class="topo-node-meta">${defaultGw ? `网关 ${esc(defaultGw)} · ` : ''}DNS ${esc(dnsUpstream)}</div>
+      ${gwText ? `<div class="topo-node-meta" title="网关 ${esc(gwText)}">网关 ${esc(gwText)}</div>` : ''}
+      <div class="topo-node-meta" title="DNS ${esc(dnsText)}">DNS ${esc(dnsText)}</div>
     </div>
 
     <div class="topo-out-proxy">

@@ -1317,6 +1317,10 @@ pub struct NetworkTopologySnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_gateway: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_gateway_v6: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_upstream_v6: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_if: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_ipv4: Option<String>,
@@ -1423,6 +1427,81 @@ pub(crate) fn parse_proc_net_route_default(content: &str) -> (Option<String>, Op
     }
 }
 
+fn parse_route_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
+    let s = hex.trim();
+    if s.len() != 32 {
+        return None;
+    }
+    let val = u128::from_str_radix(s, 16).ok()?;
+    let ip = Ipv6Addr::from(val);
+    if ip.is_unspecified() {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// Parse `/proc/net/ipv6_route` to extract the primary IPv6 default gateway.
+/// Prefers `prefer_iface` (typically WAN) when present, then picks the lowest-metric UP route.
+pub(crate) fn parse_proc_net_ipv6_route_default(
+    content: &str,
+    prefer_iface: Option<&str>,
+) -> Option<String> {
+    let mut best: Option<(bool, u32, String)> = None;
+    for line in content.lines().take(1024) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        if cols[0] != "00000000000000000000000000000000" || cols[1] != "00" {
+            continue;
+        }
+        let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
+        // Must be RTF_UP (0x1) and not RTF_REJECT (0x200).
+        if (flags & 0x1) == 0 || (flags & 0x200) != 0 {
+            continue;
+        }
+        let gw = match parse_route_hex_ipv6(cols[4]) {
+            Some(ip) => ip.to_string(),
+            None => continue,
+        };
+        let metric = u32::from_str_radix(cols[5], 16).unwrap_or(u32::MAX);
+        let matches_pref = prefer_iface.map(|p| cols[9] == p).unwrap_or(false);
+        let replace = match &best {
+            None => true,
+            Some((best_pref, best_metric, _)) => {
+                (matches_pref && !*best_pref)
+                    || (matches_pref == *best_pref && metric < *best_metric)
+            }
+        };
+        if replace {
+            best = Some((matches_pref, metric, gw));
+        }
+    }
+    best.map(|(_, _, gw)| gw)
+}
+
+/// Parse `/etc/resolv.conf` to extract the first non-loopback IPv6 nameserver, if any.
+pub(crate) fn parse_resolv_conf_ipv6_dns(content: &str) -> Option<String> {
+    for line in content.lines().take(64) {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let mut parts = trimmed.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let raw_addr = match parts.next() {
+            Some(a) => a.split('%').next().unwrap_or(a),
+            None => continue,
+        };
+        if let Ok(ip) = raw_addr.parse::<Ipv6Addr>() {
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Parse `/proc/net/arp` to count active neighbor IPv4 devices (non-zero flags and non-zero MAC).
 pub(crate) fn parse_proc_net_arp_count(content: &str, filter_iface: Option<&str>) -> usize {
     let mut seen = HashSet::new();
@@ -1517,6 +1596,10 @@ pub fn collect_network_topology(lan_if: Option<&str>) -> NetworkTopologySnapshot
     let ip_forward = read_ip_forward_enabled();
     let route_txt = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let (wan_if, default_gateway) = parse_proc_net_route_default(&route_txt);
+    let route_v6_txt = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let default_gateway_v6 = parse_proc_net_ipv6_route_default(&route_v6_txt, wan_if.as_deref());
+    let resolv_txt = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let dns_upstream_v6 = parse_resolv_conf_ipv6_dns(&resolv_txt);
     let ipv4_map = collect_iface_ipv4_map();
 
     let wan_ipv4 = wan_if.as_deref().and_then(|w| ipv4_map.get(w).cloned());
@@ -1606,6 +1689,8 @@ pub fn collect_network_topology(lan_if: Option<&str>) -> NetworkTopologySnapshot
         wan_rx_bytes,
         wan_tx_bytes,
         default_gateway,
+        default_gateway_v6,
+        dns_upstream_v6,
         lan_if: lan_if_owned,
         lan_ipv4,
         lan_clients_count,
@@ -1769,5 +1854,42 @@ mod tests {
             .interfaces
             .iter()
             .all(|i| i.role == "wan" || i.role == "lan"));
+    }
+
+    #[test]
+    fn test_parse_proc_net_ipv6_route_default_and_resolv_v6() {
+        let sample_v6_route = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000200 00000001 00000000 00000003 eth1
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000001 00000001 00000001 00000000 00000201 eth0
+20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0
+";
+        // Reject route (0x201) is ignored; lowest metric UP route on eth0 is selected.
+        assert_eq!(
+            parse_proc_net_ipv6_route_default(sample_v6_route, Some("eth0")).as_deref(),
+            Some("fe80::1")
+        );
+        // Preferring eth1 selects eth1's default gateway even with higher metric.
+        assert_eq!(
+            parse_proc_net_ipv6_route_default(sample_v6_route, Some("eth1")).as_deref(),
+            Some("fe80::2")
+        );
+        assert_eq!(parse_proc_net_ipv6_route_default("", None), None);
+
+        let resolv = "\
+# comment
+nameserver 198.51.100.1
+nameserver ::1
+nameserver 2001:db8::53%eth0 # inline comment
+nameserver 2001:db8::54
+";
+        assert_eq!(
+            parse_resolv_conf_ipv6_dns(resolv).as_deref(),
+            Some("2001:db8::53")
+        );
+        assert_eq!(
+            parse_resolv_conf_ipv6_dns("nameserver 198.51.100.1\n"),
+            None
+        );
     }
 }
