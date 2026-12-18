@@ -1093,8 +1093,11 @@ function renderNetworkTopology(s, upRate, downRate) {
 
   const outGroups = Array.isArray(s.outbound_groups) ? s.outbound_groups : [];
   const groupsRowsHtml = outGroups.slice(0, 3).map(g => {
-    const selTag = g.selected_tag || '未选定';
-    const selNode = nodes.find(n => n.tag === selTag);
+    const rawSel = g.selected || '';
+    const selTag = rawSel || '未选定';
+    const selNode = rawSel
+      ? (nodes.find(n => n.tag === rawSel) || (Array.isArray(g.static_nodes) ? g.static_nodes.find(n => n.tag === rawSel) : null))
+      : null;
     const msTxt = selNode && selNode.latency_ms != null && selNode.latency_ms >= 0 ? ` (${selNode.latency_ms}ms)` : '';
     return `
       <div class="topo-grp-row">

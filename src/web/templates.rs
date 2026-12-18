@@ -457,6 +457,8 @@ mod tests {
             std::str::from_utf8(lookup_asset("/assets/pages/dashboard.js").unwrap().1).unwrap();
         assert!(dash_js.contains("hasRecentConnsSelection"));
         assert!(dash_js.contains("isRecentConnsFrozenForInteraction"));
+        assert!(dash_js.contains("g.selected"));
+        assert!(!dash_js.contains("g.selected_tag"));
 
         let dg_js =
             std::str::from_utf8(lookup_asset("/assets/pages/domain_groups.js").unwrap().1).unwrap();
