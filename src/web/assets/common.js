@@ -623,7 +623,23 @@ function bootPage(onStatusUpdate, canPollFn = null, statusUrlFn = null) {
   refreshStatus().finally(scheduleNextPoll);
 }
 
+function initStickyNav() {
+  const topbar = document.querySelector('.topbar');
+  const navWrap = document.querySelector('.nav-wrap');
+  if (!topbar || !navWrap || typeof IntersectionObserver === 'undefined') return;
+  const observer = new IntersectionObserver(
+    entries => {
+      const entry = entries[0];
+      if (!entry) return;
+      navWrap.classList.toggle('is-stuck', !entry.isIntersecting && entry.boundingClientRect.bottom <= 0);
+    },
+    { threshold: 0 }
+  );
+  observer.observe(topbar);
+}
+
 applyTheme(getTheme());
+initStickyNav();
 
 const NODE_PICKER_STATE = {
   selected: new Set(),

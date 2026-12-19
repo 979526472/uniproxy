@@ -1,10 +1,10 @@
 <div class="nav-wrap">
-  <nav class="nav">
-    <a class="nav-btn{% if active_tab == "dashboard" %} active{% endif %}" href="/">控制面板</a>
-    <a class="nav-btn{% if active_tab == "subscriptions" %} active{% endif %}" href="/subscriptions">订阅</a>
-    <a class="nav-btn{% if active_tab == "nodes" %} active{% endif %}" href="/nodes">节点</a>
-    <a class="nav-btn{% if active_tab == "outbound-groups" %} active{% endif %}" href="/outbound-groups">节点组合</a>
-    <a class="nav-btn{% if active_tab == "domain-groups" %} active{% endif %}" href="/domain-groups">代理域名</a>
-    <a class="nav-btn{% if active_tab == "ip-groups" %} active{% endif %}" href="/ip-groups">代理 IP</a>
+  <nav class="nav" aria-label="主导航">
+    <a class="nav-btn{% if active_tab == "dashboard" %} active{% endif %}" href="/"{% if active_tab == "dashboard" %} aria-current="page"{% endif %}>控制面板</a>
+    <a class="nav-btn{% if active_tab == "subscriptions" %} active{% endif %}" href="/subscriptions"{% if active_tab == "subscriptions" %} aria-current="page"{% endif %}>订阅</a>
+    <a class="nav-btn{% if active_tab == "nodes" %} active{% endif %}" href="/nodes"{% if active_tab == "nodes" %} aria-current="page"{% endif %}>节点</a>
+    <a class="nav-btn{% if active_tab == "outbound-groups" %} active{% endif %}" href="/outbound-groups"{% if active_tab == "outbound-groups" %} aria-current="page"{% endif %}>节点组合</a>
+    <a class="nav-btn{% if active_tab == "domain-groups" %} active{% endif %}" href="/domain-groups"{% if active_tab == "domain-groups" %} aria-current="page"{% endif %}>代理域名</a>
+    <a class="nav-btn{% if active_tab == "ip-groups" %} active{% endif %}" href="/ip-groups"{% if active_tab == "ip-groups" %} aria-current="page"{% endif %}>代理 IP</a>
   </nav>
 </div>

@@ -305,10 +305,23 @@ mod tests {
             );
             assert!(html.contains(page_js), "{} missing {}", route, page_js);
             assert!(
-                html.contains(&format!("class=\"nav-btn active\" {}", active_href)),
-                "{} should mark {} active",
+                html.contains(&format!(
+                    "class=\"nav-btn active\" {} aria-current=\"page\"",
+                    active_href
+                )),
+                "{} should mark {} active with aria-current",
                 route,
                 active_href
+            );
+            assert!(
+                !html.contains("header-sticky"),
+                "{} should not wrap topbar in sticky container",
+                route
+            );
+            assert!(
+                html.contains("class=\"nav-wrap\""),
+                "{} missing sticky nav wrapper",
+                route
             );
             assert!(
                 html.contains("id=\"modal-pw\""),
@@ -465,6 +478,11 @@ mod tests {
         let (ct_css, css) = lookup_asset("/assets/app.css").expect("app.css must exist");
         assert!(ct_css.starts_with("text/css"));
         assert!(!css.is_empty());
+        let css_str = std::str::from_utf8(css).unwrap();
+        assert!(!css_str.contains(".header-sticky"));
+        assert!(css_str.contains(".nav-wrap{position:sticky;top:0;"));
+        assert!(css_str.contains(".nav-wrap.is-stuck{"));
+        assert!(css_str.contains("scroll-padding-top:52px;"));
 
         for js_path in [
             "/assets/common.js",
@@ -491,6 +509,7 @@ mod tests {
         assert!(common_js.contains("copyText"));
         assert!(common_js.contains("pagerSig"));
         assert!(common_js.contains("isInteractingInside(el)"));
+        assert!(common_js.contains("initStickyNav"));
 
         let dash_js =
             std::str::from_utf8(lookup_asset("/assets/pages/dashboard.js").unwrap().1).unwrap();
