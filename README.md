@@ -1,5 +1,7 @@
 # UniProxy
 
+**中文** | [English](README.en.md)
+
 **面向通用 Linux 与路由器的极致轻量透明分流代理。**
 
 > 纯 Rust 静态单文件（~2.9 MB，内存 ~2–3 MB，零 `systemd` 运行依赖），坚持**简单好用、轻量高效、最低入侵**原则，既可直接跑在 **Debian / Ubuntu 等普通 Linux 主机或网关**，也可跑在 **OpenWrt、双网口软路由或特定原厂固件路由器**上。
@@ -18,7 +20,7 @@
 - **不伤硬件加速**：路由器上自动识别 LAN 网桥/网卡（`br0`、`br-lan` 等），仅劫持 DNS 与规则命中的 Fake-IP / CIDR 流量；**直连流量 100% 走原厂 NPU / FFE 硬件转发**。
 - **通用 Linux 即放即用**：单机桌面或服务器无需 `br0`，自动走 `OUTPUT` + `SO_MARK` 本机出口劫持，原生兼容 `nftables`（Debian 13 等）与 `iptables`。
 - **精简端口暴露**：默认专注全局透明代理，`:2334`（HTTP/SOCKS5 混合代理）**默认关闭**，可在 Web 后台顶部按需一键启停。
-- **全协议 & 现代化面板**：支持 **VLESS**（Reality / Vision / WS / TLS）、**Trojan**、**Shadowsocks**（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` + `simple-obfs` HTTP）、**Hysteria2**、**OpenVPN**、**SOCKS5**、**HTTP**；内置 Web 控制台（`:9090`，默认密码 `admin`），支持资源曲线、浏览器本地 5 分钟日志缓存、订阅与延迟测速。
+- **全协议 & 现代化面板**：独立纯 Rust 协议栈（非 sing-box 内核），支持 **VLESS**（Reality / Encryption / Vision / WS / TLS）、**Trojan**、**Shadowsocks**（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` + `simple-obfs` HTTP）、**Hysteria2**、**WireGuard**（纯 Rust Noise_IKpsk2 用户态 IPv4 隧道，零额外依赖）、**OpenVPN**（用户态 IPv4 隧道）、**SOCKS5**、**HTTP / HTTPS**（TLS 加密 `CONNECT`）；内置 Web 控制台（`:9090`，默认密码 `admin`），支持统一的「导入节点」菜单（兼容 Sing-box 节点格式、Clash、分享链接、Base64；HTTPS / WireGuard / OpenVPN 支持浏览器本地解析后直接导入）、资源曲线、浏览器本地 5 分钟日志缓存、订阅与延迟测速。
 
 ---
 
@@ -30,7 +32,7 @@ flowchart LR
     DNS -->|"直连域名 → 上游真实 IP"| DIRECT["内核直连 / 路由器 NPU 硬件转发 (0% CPU)"]
     DNS -->|"代理域名 → Fake-IP (198.19.240.x)"| TPROXY["uniproxy 透明代理 (:12345)"]
     APP -->|"直连 IP"| DIRECT
-    APP -->|"Fake-IP / 代理 CIDR (TCP)"| TPROXY --> OUT["VLESS / Trojan / SS / Hy2 / OVPN / SOCKS5 / HTTP"]
+    APP -->|"Fake-IP / 代理 CIDR (TCP)"| TPROXY --> OUT["VLESS / Trojan / SS / Hy2 / WG / OVPN / SOCKS5 / HTTP(S)"]
     APP -.->|"手动代理 (后台按需开启 :2334)"| TPROXY
 ```
 

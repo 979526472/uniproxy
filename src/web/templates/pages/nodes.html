@@ -6,23 +6,34 @@
   <div class="card">
     <div class="card-head">
       <div class="card-title">🌐 出口节点管理 <span class="badge" id="node-count-badge">0</span></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <select id="ip-preference-sel" onchange="onIpPreferenceChange(this.value)" title="全局 IP 栈偏好（Happy Eyeballs 自动竞速 / 优先 IPv4 / 优先 IPv6）" style="width:auto;padding:6px 10px;font-size:12px;">
-          <option value="prefer_v4">IP: 优先 IPv4</option>
-          <option value="auto">IP: 自动竞速 (Happy Eyeballs)</option>
-          <option value="prefer_v6">IP: 优先 IPv6</option>
-        </select>
-        <select id="speedtest-target-sel" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站" style="width:auto;padding:6px 10px;font-size:12px;">
-          <option value="google">测速源: Google (https://www.google.com/generate_204)</option>
-          <option value="gstatic">测速源: Gstatic (http://www.gstatic.com/generate_204)</option>
-          <option value="cloudflare">测速源: Cloudflare (http://cp.cloudflare.com/generate_204)</option>
-        </select>
+      <div class="card-actions">
         <button class="sec" onclick="testAllNodes()" id="btn-test-all">⚡ 全部测速</button>
-        <button class="pri" onclick="openJsonImportModal()">📄 JSON 导入</button>
-        <button class="pri" onclick="openHttpsImportModal()">🔒 HTTPS 代理</button>
-        <button class="pri" onclick="openWgImportModal()">🛡 WireGuard 导入</button>
-        <button class="pri" onclick="openOvpnImportModal()">🔐 OpenVPN 导入</button>
-        <button class="pri" onclick="openSubUrlImportModal()">🔗 订阅地址导入</button>
+        <div class="dropdown" id="node-import-dropdown">
+          <button type="button" class="pri" onclick="toggleImportMenu(event)" aria-haspopup="menu" aria-expanded="false" id="btn-import-menu">➕ 导入节点 ▾</button>
+          <div class="dropdown-menu" role="menu">
+            <button type="button" class="dropdown-item" role="menuitem" onclick="closeImportMenu();openJsonImportModal()">
+              <span>📄 JSON / YAML / 分享链接</span>
+              <span class="dropdown-item-sub">兼容 Sing-box 格式、Clash、URI 或 Base64</span>
+            </button>
+            <button type="button" class="dropdown-item" role="menuitem" onclick="closeImportMenu();openSubUrlImportModal()">
+              <span>🔗 订阅地址导入</span>
+              <span class="dropdown-item-sub">一次性拉取导入，不保存订阅</span>
+            </button>
+            <div class="dropdown-sep"></div>
+            <button type="button" class="dropdown-item" role="menuitem" onclick="closeImportMenu();openHttpsImportModal()">
+              <span>🔒 HTTPS 代理</span>
+              <span class="dropdown-item-sub">浏览器解析 https:// 代理链接</span>
+            </button>
+            <button type="button" class="dropdown-item" role="menuitem" onclick="closeImportMenu();openWgImportModal()">
+              <span>🛡 WireGuard 配置</span>
+              <span class="dropdown-item-sub">上传或粘贴 .conf，本地解析</span>
+            </button>
+            <button type="button" class="dropdown-item" role="menuitem" onclick="closeImportMenu();openOvpnImportModal()">
+              <span>🔐 OpenVPN 配置</span>
+              <span class="dropdown-item-sub">上传或粘贴 .ovpn，本地解析</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="toolbar">
@@ -34,6 +45,16 @@
         <option value="default">默认排序</option>
         <option value="lat_asc">延迟: 低 → 高</option>
         <option value="lat_desc">延迟: 高 → 低</option>
+      </select>
+      <select id="ip-preference-sel" class="toolbar-select" onchange="onIpPreferenceChange(this.value)" title="全局 IP 栈偏好（Happy Eyeballs 自动竞速 / 优先 IPv4 / 优先 IPv6）">
+        <option value="prefer_v4">IP: 优先 IPv4</option>
+        <option value="auto">IP: 自动竞速</option>
+        <option value="prefer_v6">IP: 优先 IPv6</option>
+      </select>
+      <select id="speedtest-target-sel" class="toolbar-select" onchange="onSpeedtestTargetChange(this.value)" title="选择延迟测速目标站">
+        <option value="google" title="Google (https://www.google.com/generate_204)">测速源: Google</option>
+        <option value="gstatic" title="Gstatic (http://www.gstatic.com/generate_204)">测速源: Gstatic</option>
+        <option value="cloudflare" title="Cloudflare (http://cp.cloudflare.com/generate_204)">测速源: Cloudflare</option>
       </select>
       <div class="seg-group" role="group" aria-label="视图切换">
         <button type="button" class="seg-btn active" id="node-view-card-btn" onclick="setNodeViewMode('card')">卡片</button>

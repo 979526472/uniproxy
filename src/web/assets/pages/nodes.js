@@ -583,9 +583,36 @@ async function saveNodeEdit() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+// ---------- Import dropdown menu ----------
+
+function toggleImportMenu(ev) {
+  if (ev) ev.stopPropagation();
+  const wrap = document.getElementById('node-import-dropdown');
+  const btn = document.getElementById('btn-import-menu');
+  if (!wrap || !btn) return;
+  const open = wrap.classList.toggle('open');
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function closeImportMenu() {
+  const wrap = document.getElementById('node-import-dropdown');
+  const btn = document.getElementById('btn-import-menu');
+  if (!wrap || !btn) return;
+  wrap.classList.remove('open');
+  btn.setAttribute('aria-expanded', 'false');
+}
+
+document.addEventListener('click', (ev) => {
+  const wrap = document.getElementById('node-import-dropdown');
+  if (wrap && !wrap.contains(ev.target)) closeImportMenu();
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeImportMenu();
+});
+
 function openJsonImportModal() {
   document.getElementById('json-import-raw').value = '';
-  document.getElementById('json-import-preview').textContent = '提示：支持 Sing-box JSON、Clash YAML/JSON、分享链接或 Base64；可点击右上角「填入示例」查看无真值示例。';
+  document.getElementById('json-import-preview').textContent = '提示：仅兼容 Sing-box 节点字段（非 Sing-box 内核），支持 JSON、Clash YAML/JSON、分享链接或 Base64；可点击右上角「填入示例」查看。';
   openModal('modal-json-import');
 }
 function fillJsonExample() {
