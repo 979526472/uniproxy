@@ -736,6 +736,7 @@ mod tests {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         }
     }
 

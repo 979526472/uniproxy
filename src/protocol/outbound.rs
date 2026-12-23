@@ -3,6 +3,7 @@ use super::openvpn::OpenVpnStream;
 use super::ss::ShadowsocksStream;
 use super::trojan::TrojanStream;
 use super::vless::{dial_tcp_with_pref, shared_tls_config, TargetAddr, VlessStream};
+use super::wireguard::WireGuardStream;
 use crate::config::{IpPreference, ProxyNode};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
@@ -83,6 +84,7 @@ pub enum ProxyStream {
     Trojan(Box<TrojanStream>),
     Shadowsocks(Box<ShadowsocksStream>),
     OpenVpn(OpenVpnStream),
+    WireGuard(WireGuardStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -100,6 +102,7 @@ impl AsyncRead for ProxyStream {
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_read(cx, buf),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::WireGuard(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -119,6 +122,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_write(cx, buf),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::WireGuard(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -132,6 +136,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_flush(cx),
             ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_flush(cx),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::WireGuard(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -145,6 +150,7 @@ impl AsyncWrite for ProxyStream {
             ProxyStream::Trojan(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ProxyStream::Shadowsocks(s) => Pin::new(&mut **s).poll_shutdown(cx),
             ProxyStream::OpenVpn(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::WireGuard(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -396,6 +402,9 @@ impl ProxyStream {
             "openvpn" => OpenVpnStream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(ProxyStream::OpenVpn),
+            "wireguard" => WireGuardStream::connect_with_pref(node, target, global_pref)
+                .await
+                .map(ProxyStream::WireGuard),
             _ => VlessStream::connect_with_pref(node, target, global_pref)
                 .await
                 .map(|s| ProxyStream::Vless(Box::new(s))),
@@ -704,6 +713,7 @@ mod tests {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         }
     }
 

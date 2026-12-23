@@ -1727,13 +1727,18 @@ pub fn is_outbound_group_in_use(state: &AppState, group_name: &str) -> bool {
         .any(|g| g.enabled && g.outbound == target)
 }
 
-fn collect_referenced_ovpn_keys(
+fn collect_referenced_tunnel_keys(
     state: &AppState,
-) -> std::collections::HashSet<crate::protocol::openvpn::OvpnPoolKey> {
+) -> (
+    std::collections::HashSet<crate::protocol::openvpn::OvpnPoolKey>,
+    std::collections::HashSet<crate::protocol::wireguard::WgPoolKey>,
+) {
     use crate::protocol::openvpn::ovpn_pool_key;
+    use crate::protocol::wireguard::wg_pool_key;
     use std::collections::HashSet;
 
-    let mut keys = HashSet::new();
+    let mut ovpn_keys = HashSet::new();
+    let mut wg_keys = HashSet::new();
     let active = state.active_node_tag.read().unwrap().clone();
     let mut outbounds: Vec<String> = Vec::new();
     if !active.is_empty() {
@@ -1774,18 +1779,22 @@ fn collect_referenced_ovpn_keys(
                         .or_else(|| nodes.iter().find(|n| n.tag == *m))
                     {
                         if n.protocol == "openvpn" {
-                            keys.insert(ovpn_pool_key(n));
+                            ovpn_keys.insert(ovpn_pool_key(n));
+                        } else if n.protocol == "wireguard" {
+                            wg_keys.insert(wg_pool_key(n));
                         }
                     }
                 }
             }
         } else if let Some(n) = nodes.iter().find(|n| n.tag == ob) {
             if n.protocol == "openvpn" {
-                keys.insert(ovpn_pool_key(n));
+                ovpn_keys.insert(ovpn_pool_key(n));
+            } else if n.protocol == "wireguard" {
+                wg_keys.insert(wg_pool_key(n));
             }
         }
     }
-    keys
+    (ovpn_keys, wg_keys)
 }
 
 /// Background scheduler that triggers urltest for OutboundGroups on interval or daily schedule.
@@ -1809,8 +1818,9 @@ pub async fn run_urltest_scheduler(state: Arc<AppState>) {
         for name in due_names {
             let _ = run_urltest_for_group(&state, &name).await;
         }
-        let keep_ovpn = collect_referenced_ovpn_keys(&state);
+        let (keep_ovpn, keep_wg) = collect_referenced_tunnel_keys(&state);
         crate::protocol::openvpn::close_idle_unreferenced_tunnels(&keep_ovpn).await;
+        crate::protocol::wireguard::close_idle_unreferenced_tunnels(&keep_wg).await;
         crate::protocol::hy2::close_idle_connections().await;
     }
 }
@@ -2577,6 +2587,7 @@ mod tests {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         }
     }
 
@@ -3686,7 +3697,7 @@ mod tests {
         );
 
         assert!(!is_outbound_group_in_use(&st, "G-OVPN"));
-        assert!(collect_referenced_ovpn_keys(&st).is_empty());
+        assert!(collect_referenced_tunnel_keys(&st).0.is_empty());
 
         // Enable the domain group -> now both urltest and ovpn keep keys include it
         let mut groups = st.rules.get_groups();
@@ -3694,7 +3705,7 @@ mod tests {
         st.rules.set_groups(groups);
 
         assert!(is_outbound_group_in_use(&st, "G-OVPN"));
-        assert_eq!(collect_referenced_ovpn_keys(&st).len(), 1);
+        assert_eq!(collect_referenced_tunnel_keys(&st).0.len(), 1);
     }
 
     #[test]

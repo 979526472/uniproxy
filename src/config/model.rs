@@ -1,4 +1,4 @@
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -157,9 +157,67 @@ pub struct OpenVpnConfig {
     pub comp_lzo: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireGuardConfig {
+    /// Base64-encoded 32-byte Curve25519 private key.
+    #[serde(default)]
+    pub private_key: String,
+    /// Base64-encoded 32-byte Curve25519 peer public key.
+    #[serde(default)]
+    pub peer_public_key: String,
+    /// Optional Base64-encoded 32-byte preshared key (PSK).
+    #[serde(default)]
+    pub preshared_key: String,
+    /// Local tunnel IPv4 address with optional prefix, e.g. "10.0.0.2/32".
+    #[serde(default)]
+    pub local_address: String,
+    /// Optional IPv4 DNS server inside the tunnel, e.g. "1.1.1.1".
+    #[serde(default)]
+    pub dns: String,
+    /// Tunnel MTU (0 defaults to 1420).
+    #[serde(default)]
+    pub mtu: u16,
+    /// Persistent keepalive interval in seconds (0 disables).
+    #[serde(default)]
+    pub persistent_keepalive: u16,
+    /// Optional 3-byte WireGuard reserved field.
+    #[serde(default)]
+    pub reserved: [u8; 3],
+}
+
+pub fn decode_wg_key(raw: &str) -> Result<[u8; 32], ()> {
+    let trimmed = raw.trim();
+    let decoded = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|_| ())?;
+    if decoded.len() != 32 {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+pub fn parse_wg_local_ipv4(raw: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let (ip_str, prefix) = match first.split_once('/') {
+        Some((ip, p)) => (ip.trim(), p.trim().parse::<u8>().ok()?),
+        None => (first, 32),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    Some((ip, prefix))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyNode {
-    /// "vless" | "http" | "socks" | "hysteria2" | "trojan" | "shadowsocks" | "openvpn"
+    /// "vless" | "http" | "socks" | "hysteria2" | "trojan" | "shadowsocks" | "openvpn" | "wireguard"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     pub tag: String,
@@ -220,6 +278,8 @@ pub struct ProxyNode {
     pub ip_preference: Option<IpPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openvpn: Option<OpenVpnConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<WireGuardConfig>,
 }
 
 impl ProxyNode {
@@ -253,6 +313,7 @@ impl ProxyNode {
                     .unwrap_or_else(|| "UDP".to_string());
                 format!("OpenVPN ({})", proto)
             }
+            "wireguard" => "WireGuard".to_string(),
             "trojan" => {
                 if self.ws_enabled {
                     if self.tls_enabled {
@@ -450,6 +511,11 @@ impl ProxyNode {
                 }
                 if let Some(ref ovpn) = self.openvpn {
                     obj.insert("openvpn".into(), serde_json::json!(ovpn));
+                }
+            }
+            "wireguard" => {
+                if let Some(ref wg) = self.wireguard {
+                    obj.insert("wireguard".into(), serde_json::json!(wg));
                 }
             }
             _ => {}
@@ -789,6 +855,8 @@ pub struct SbOutbound {
     pub ip_preference: Option<String>,
     #[serde(default)]
     pub openvpn: Option<OpenVpnConfig>,
+    #[serde(default)]
+    pub wireguard: Option<WireGuardConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1054,6 +1122,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 source_sub: None,
                 ip_preference,
                 openvpn: None,
+                wireguard: None,
             })
         }
         "http" => Some(ProxyNode {
@@ -1085,6 +1154,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             source_sub: None,
             ip_preference,
             openvpn: None,
+            wireguard: None,
         }),
         "socks" | "socks5" => Some(ProxyNode {
             protocol: "socks".to_string(),
@@ -1115,6 +1185,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             source_sub: None,
             ip_preference,
             openvpn: None,
+            wireguard: None,
         }),
         "trojan" => {
             let (ws_enabled, ws_path, ws_host, early_data_len) = match ob.transport.as_ref() {
@@ -1159,6 +1230,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 source_sub: None,
                 ip_preference,
                 openvpn: None,
+                wireguard: None,
             })
         }
         "hysteria2" => Some(ProxyNode {
@@ -1190,6 +1262,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
             source_sub: None,
             ip_preference,
             openvpn: None,
+            wireguard: None,
         }),
         "shadowsocks" | "ss" => {
             let method = ob.method.trim().to_ascii_lowercase();
@@ -1226,6 +1299,7 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 source_sub: None,
                 ip_preference,
                 openvpn: None,
+                wireguard: None,
             })
         }
         "openvpn" => {
@@ -1265,6 +1339,53 @@ pub fn sb_outbound_to_node(ob: SbOutbound) -> Option<ProxyNode> {
                 source_sub: None,
                 ip_preference,
                 openvpn: Some(ovpn),
+                wireguard: None,
+            })
+        }
+        "wireguard" | "wg" => {
+            let mut wg = ob.wireguard?;
+            wg.private_key = wg.private_key.trim().to_string();
+            wg.peer_public_key = wg.peer_public_key.trim().to_string();
+            wg.preshared_key = wg.preshared_key.trim().to_string();
+            wg.local_address = wg.local_address.trim().to_string();
+            wg.dns = wg.dns.trim().to_string();
+            let psk_ok = wg.preshared_key.is_empty() || decode_wg_key(&wg.preshared_key).is_ok();
+            let supported = decode_wg_key(&wg.private_key).is_ok()
+                && decode_wg_key(&wg.peer_public_key).is_ok()
+                && psk_ok
+                && parse_wg_local_ipv4(&wg.local_address).is_some()
+                && !ob.server.trim().is_empty()
+                && ob.server_port > 0;
+            Some(ProxyNode {
+                protocol: "wireguard".to_string(),
+                tag,
+                server: ob.server.trim().to_string(),
+                server_port: ob.server_port,
+                uuid: [0u8; 16],
+                uuid_str: String::new(),
+                flow: String::new(),
+                username: String::new(),
+                password: String::new(),
+                tls_enabled: false,
+                tls_insecure: false,
+                sni: String::new(),
+                ws_enabled: false,
+                ws_path: String::new(),
+                ws_host: String::new(),
+                early_data_len: 0,
+                is_reality: false,
+                reality_public_key: [0u8; 32],
+                reality_short_id: [0u8; 8],
+                reality_pqv: Vec::new(),
+                vless_encryption: String::new(),
+                ss_method: String::new(),
+                ss_plugin: String::new(),
+                ss_plugin_opts: String::new(),
+                supported,
+                source_sub: None,
+                ip_preference,
+                openvpn: None,
+                wireguard: Some(wg),
             })
         }
         _ => None,
@@ -1305,6 +1426,7 @@ mod tests {
             source_sub: Some("sub_1".into()),
             ip_preference: Some(IpPreference::Auto),
             openvpn: None,
+            wireguard: None,
         }
     }
 
@@ -1368,6 +1490,84 @@ mod tests {
         assert_eq!(back.openvpn, node.openvpn);
         assert_eq!(back.username, "alice");
         assert_eq!(back.password, "secret");
+    }
+
+    #[test]
+    fn test_wireguard_singbox_roundtrip_and_validation() {
+        let priv_key = STANDARD.encode([0x11u8; 32]);
+        let pub_key = STANDARD.encode([0x22u8; 32]);
+        let psk = STANDARD.encode([0x33u8; 32]);
+        let ob: SbOutbound = serde_json::from_value(serde_json::json!({
+            "type": "wireguard",
+            "tag": "US-WG",
+            "server": "198.51.100.10",
+            "server_port": 51820,
+            "wireguard": {
+                "private_key": priv_key,
+                "peer_public_key": pub_key,
+                "preshared_key": psk,
+                "local_address": "10.0.0.2/32",
+                "dns": "1.1.1.1",
+                "mtu": 1420,
+                "persistent_keepalive": 25,
+                "reserved": [0, 0, 0]
+            }
+        }))
+        .expect("deserialize wg outbound");
+        let node = sb_outbound_to_node(ob).expect("wg node");
+        assert_eq!(node.protocol, "wireguard");
+        assert_eq!(node.transport_label(), "WireGuard");
+        assert!(node.supported);
+
+        let exported = node.to_singbox_json();
+        let ob_back: SbOutbound = serde_json::from_value(exported).expect("re-parse wg outbound");
+        let back = sb_outbound_to_node(ob_back).expect("wg roundtrip");
+        assert_eq!(back.wireguard, node.wireguard);
+        assert!(back.supported);
+
+        // Invalid key length marks node unsupported
+        let bad_ob: SbOutbound = serde_json::from_value(serde_json::json!({
+            "type": "wireguard",
+            "tag": "Bad-WG",
+            "server": "198.51.100.11",
+            "server_port": 51820,
+            "wireguard": {
+                "private_key": "not-a-valid-key",
+                "peer_public_key": STANDARD.encode([0x22u8; 32]),
+                "local_address": "10.0.0.2/32"
+            }
+        }))
+        .expect("deserialize bad wg");
+        let bad_node = sb_outbound_to_node(bad_ob).expect("bad wg node");
+        assert!(!bad_node.supported);
+    }
+
+    #[test]
+    fn test_https_proxy_subdomain_token_outbound() {
+        let host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.edge.example.com";
+        let ob: SbOutbound = serde_json::from_value(serde_json::json!({
+            "type": "http",
+            "tag": "US-HTTPS",
+            "server": host,
+            "server_port": 7167,
+            "username": "",
+            "password": "",
+            "tls": {
+                "enabled": true,
+                "server_name": host,
+                "insecure": false
+            }
+        }))
+        .expect("deserialize https outbound");
+        let node = sb_outbound_to_node(ob).expect("https node");
+        assert_eq!(node.protocol, "http");
+        assert_eq!(node.transport_label(), "HTTP+TLS");
+        assert!(node.tls_enabled);
+        assert!(!node.tls_insecure);
+        assert_eq!(node.server, host);
+        assert_eq!(node.server_port, 7167);
+        assert_eq!(node.sni, host);
+        assert!(node.supported);
     }
 
     #[test]

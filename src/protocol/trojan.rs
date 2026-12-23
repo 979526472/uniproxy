@@ -267,6 +267,7 @@ mod tests {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         };
 
         let target = TargetAddr::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), target_port);

@@ -190,6 +190,7 @@ impl UriSchemeParser for VlessUriParser {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         })
     }
 }
@@ -244,6 +245,7 @@ impl UriSchemeParser for Hysteria2UriParser {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         })
     }
 }
@@ -310,6 +312,7 @@ impl UriSchemeParser for TrojanUriParser {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         })
     }
 }
@@ -375,6 +378,7 @@ impl UriSchemeParser for HttpSocksUriParser {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         })
     }
 }
@@ -469,6 +473,7 @@ impl UriSchemeParser for ShadowsocksUriParser {
             source_sub: None,
             ip_preference: None,
             openvpn: None,
+            wireguard: None,
         })
     }
 }

@@ -857,4 +857,293 @@ async function runOvpnImport() {
   }
 }
 
+// ---------- HTTPS Proxy import (parsed in browser) ----------
+
+let PARSED_HTTPS = null;
+
+function openHttpsImportModal() {
+  PARSED_HTTPS = null;
+  document.getElementById('https-import-url').value = '';
+  document.getElementById('https-import-tag').value = '';
+  document.getElementById('https-import-sni').value = '';
+  document.getElementById('https-import-insecure').checked = false;
+  document.getElementById('https-parsed-summary').textContent = '请输入 https:// 开头的代理链接。';
+  openModal('modal-https-import');
+}
+
+function parseHttpsProxyUrl(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { error: 'URL 格式无效，请检查链接是否完整。' };
+  }
+  if (u.protocol !== 'https:') {
+    return { error: '仅支持 https:// 开头的 HTTPS 代理链接。' };
+  }
+  const server = (u.hostname || '').replace(/^\[|\]$/g, '');
+  if (!server) return { error: '缺少服务器地址。' };
+  const port = u.port ? parseInt(u.port, 10) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { error: '端口无效。' };
+  }
+  const username = u.username ? decodeURIComponent(u.username) : '';
+  const password = u.password ? decodeURIComponent(u.password) : '';
+  const frag = u.hash ? decodeURIComponent(u.hash.slice(1)).trim() : '';
+  let suggested_tag = frag;
+  if (!suggested_tag) {
+    const parts = server.split('.');
+    suggested_tag = parts.length > 2 && parts[0].length > 24
+      ? `HTTPS-${parts.slice(1).join('.')}`
+      : `HTTPS-${server}`;
+  }
+  return { server, port, username, password, suggested_tag };
+}
+
+function parseHttpsInBrowser() {
+  const raw = document.getElementById('https-import-url').value;
+  const box = document.getElementById('https-parsed-summary');
+  if (!raw.trim()) {
+    PARSED_HTTPS = null;
+    box.textContent = '请输入 https:// 开头的代理链接。';
+    return;
+  }
+  const parsed = parseHttpsProxyUrl(raw);
+  if (!parsed || parsed.error) {
+    PARSED_HTTPS = null;
+    box.textContent = parsed ? `✗ ${parsed.error}` : '请输入 https:// 开头的代理链接。';
+    return;
+  }
+  PARSED_HTTPS = parsed;
+  const tagInput = document.getElementById('https-import-tag');
+  if (!tagInput.value.trim() && parsed.suggested_tag) {
+    tagInput.value = parsed.suggested_tag;
+  }
+  const authLabel = (parsed.username || parsed.password) ? 'Basic 认证' : '无认证（或子域 Token）';
+  box.innerHTML = `服务器: <strong>${esc(parsed.server)}:${parsed.port}</strong> · TLS: ✓ · 认证: ${esc(authLabel)}`;
+}
+
+async function runHttpsImport() {
+  if (!PARSED_HTTPS) return toast('请先输入有效的 https:// 代理链接', 'err');
+  const tag = document.getElementById('https-import-tag').value.trim();
+  if (!tag) return toast('请输入节点名称', 'err');
+  const sni = document.getElementById('https-import-sni').value.trim() || PARSED_HTTPS.server;
+  const insecure = document.getElementById('https-import-insecure').checked;
+  const outbound = {
+    type: 'http',
+    tag,
+    server: PARSED_HTTPS.server,
+    server_port: PARSED_HTTPS.port,
+    username: PARSED_HTTPS.username,
+    password: PARSED_HTTPS.password,
+    tls: {
+      enabled: true,
+      server_name: sni,
+      insecure
+    }
+  };
+  const raw = JSON.stringify({ outbounds: [outbound] });
+  const mode = document.getElementById('https-import-mode').value;
+  try {
+    const r = await api('/api/nodes/import', { method: 'POST', body: JSON.stringify({ raw, mode }) });
+    const sm = r.summary;
+    closeModal('modal-https-import');
+    toast(`HTTPS 代理导入完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+    refreshStatus();
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+// ---------- WireGuard import (parsed in browser) ----------
+
+let PARSED_WG = null;
+let WG_FILE_NAME = '';
+
+function openWgImportModal() {
+  PARSED_WG = null;
+  WG_FILE_NAME = '';
+  document.getElementById('wg-file-input').value = '';
+  document.getElementById('wg-raw').value = '';
+  document.getElementById('wg-tag').value = '';
+  document.getElementById('wg-parsed-summary').textContent = '请选择或粘贴 WireGuard .conf 配置文件。';
+  openModal('modal-wg-import');
+}
+
+function onWgFileSelected(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  WG_FILE_NAME = file.name.replace(/\.(conf|txt)$/i, '');
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById('wg-raw').value = String(reader.result || '');
+    parseWgInBrowser();
+  };
+  reader.readAsText(file);
+}
+
+function isValidWgBase64Key(val) {
+  const s = (val || '').trim();
+  if (!s) return false;
+  try {
+    const bin = atob(s);
+    return bin.length === 32;
+  } catch {
+    return false;
+  }
+}
+
+function parseWgEndpoint(raw) {
+  const s = (raw || '').trim();
+  if (!s) return null;
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    if (end < 0) return null;
+    const host = s.slice(1, end);
+    const rest = s.slice(end + 1);
+    if (!rest.startsWith(':')) return null;
+    const port = parseInt(rest.slice(1), 10);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { server: host, port };
+  }
+  const idx = s.lastIndexOf(':');
+  if (idx < 0) return null;
+  const host = s.slice(0, idx).trim();
+  const port = parseInt(s.slice(idx + 1).trim(), 10);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { server: host, port };
+}
+
+function parseWgConfig(raw, fileName) {
+  let section = '';
+  let private_key = '';
+  let local_address = '';
+  let dns = '';
+  let mtu = 0;
+  let peer_public_key = '';
+  let preshared_key = '';
+  let endpoint = null;
+  let persistent_keepalive = 0;
+
+  for (const line of raw.split(/\r?\n/)) {
+    const clean = line.replace(/#.*$/, '').trim();
+    if (!clean) continue;
+    if (clean.startsWith('[') && clean.endsWith(']')) {
+      section = clean.slice(1, -1).trim().toLowerCase();
+      continue;
+    }
+    const eq = clean.indexOf('=');
+    if (eq < 0) continue;
+    const key = clean.slice(0, eq).trim().toLowerCase();
+    const val = clean.slice(eq + 1).trim();
+    if (section === 'interface') {
+      if (key === 'privatekey') private_key = val;
+      else if (key === 'address') {
+        const v4 = val.split(',').map(x => x.trim()).find(x => x && !x.includes(':'));
+        if (v4) local_address = v4;
+      } else if (key === 'dns') {
+        const v4 = val.split(',').map(x => x.trim()).find(x => x && !x.includes(':'));
+        if (v4) dns = v4;
+      } else if (key === 'mtu') {
+        const n = parseInt(val, 10);
+        if (Number.isInteger(n) && n >= 1280 && n <= 1500) mtu = n;
+      }
+    } else if (section === 'peer') {
+      if (key === 'publickey') peer_public_key = val;
+      else if (key === 'presharedkey') preshared_key = val;
+      else if (key === 'endpoint') endpoint = parseWgEndpoint(val);
+      else if (key === 'persistentkeepalive') {
+        const n = parseInt(val, 10);
+        if (Number.isInteger(n) && n > 0 && n <= 65535) persistent_keepalive = n;
+      }
+    }
+  }
+
+  const suggested_tag = fileName || (endpoint ? `WG-${endpoint.server}` : 'WireGuard');
+  return {
+    server: endpoint ? endpoint.server : '',
+    port: endpoint ? endpoint.port : 0,
+    private_key,
+    peer_public_key,
+    preshared_key,
+    local_address,
+    dns,
+    mtu,
+    persistent_keepalive,
+    suggested_tag
+  };
+}
+
+function parseWgInBrowser() {
+  const raw = document.getElementById('wg-raw').value;
+  const box = document.getElementById('wg-parsed-summary');
+  if (!raw.trim()) {
+    PARSED_WG = null;
+    box.textContent = '请选择或粘贴 WireGuard .conf 配置文件。';
+    return;
+  }
+  const parsed = parseWgConfig(raw, WG_FILE_NAME);
+  PARSED_WG = parsed;
+  const tagInput = document.getElementById('wg-tag');
+  if (!tagInput.value.trim() && parsed.suggested_tag) {
+    tagInput.value = parsed.suggested_tag;
+  }
+  const privOk = isValidWgBase64Key(parsed.private_key);
+  const pubOk = isValidWgBase64Key(parsed.peer_public_key);
+  const pskOk = !parsed.preshared_key || isValidWgBase64Key(parsed.preshared_key);
+  const items = [
+    `Endpoint: <strong>${parsed.server ? `${esc(parsed.server)}:${parsed.port}` : '✗ 缺失'}</strong>`,
+    `地址: ${parsed.local_address ? esc(parsed.local_address) : '✗ 缺失'}`,
+    `PrivateKey: ${privOk ? '✓' : '✗'}`,
+    `PublicKey: ${pubOk ? '✓' : '✗'}`,
+    `PSK: ${parsed.preshared_key ? (pskOk ? '✓ 已启用' : '✗ 格式错误') : '未设置'}`,
+    `DNS: ${parsed.dns ? esc(parsed.dns) : '默认 1.1.1.1'}`,
+    `Keepalive: ${parsed.persistent_keepalive ? `${parsed.persistent_keepalive}s` : '关闭'}`
+  ];
+  box.innerHTML = items.join(' · ');
+}
+
+async function runWgImport() {
+  if (!PARSED_WG) return toast('请先选择或粘贴 WireGuard .conf 配置', 'err');
+  const tag = document.getElementById('wg-tag').value.trim();
+  if (!tag) return toast('请输入节点名称', 'err');
+  if (!PARSED_WG.server || !PARSED_WG.port) return toast('缺少有效的 Endpoint 地址与端口', 'err');
+  if (!isValidWgBase64Key(PARSED_WG.private_key)) return toast('PrivateKey 必须是有效的 32 字节 Base64 密钥', 'err');
+  if (!isValidWgBase64Key(PARSED_WG.peer_public_key)) return toast('PublicKey 必须是有效的 32 字节 Base64 密钥', 'err');
+  if (PARSED_WG.preshared_key && !isValidWgBase64Key(PARSED_WG.preshared_key)) {
+    return toast('PresharedKey 必须是有效的 32 字节 Base64 密钥', 'err');
+  }
+  if (!PARSED_WG.local_address) return toast('缺少有效的 IPv4 Address（例如 10.0.0.2/32）', 'err');
+
+  const outbound = {
+    type: 'wireguard',
+    tag,
+    server: PARSED_WG.server,
+    server_port: PARSED_WG.port,
+    wireguard: {
+      private_key: PARSED_WG.private_key,
+      peer_public_key: PARSED_WG.peer_public_key,
+      preshared_key: PARSED_WG.preshared_key,
+      local_address: PARSED_WG.local_address,
+      dns: PARSED_WG.dns,
+      mtu: PARSED_WG.mtu,
+      persistent_keepalive: PARSED_WG.persistent_keepalive,
+      reserved: [0, 0, 0]
+    }
+  };
+  const raw = JSON.stringify({ outbounds: [outbound] });
+  const mode = document.getElementById('wg-import-mode').value;
+  try {
+    const r = await api('/api/nodes/import', { method: 'POST', body: JSON.stringify({ raw, mode }) });
+    const sm = r.summary;
+    closeModal('modal-wg-import');
+    toast(`WireGuard 导入完成：新增 ${sm.added}，覆盖 ${sm.overwritten}，跳过 ${sm.skipped}`);
+    refreshStatus();
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
 bootPage(renderNodes);

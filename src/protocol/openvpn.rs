@@ -2397,6 +2397,7 @@ mod tests {
                 auth_user_pass: true,
                 comp_lzo: "no".to_string(),
             }),
+            wireguard: None,
         };
         let stream = OpenVpnStream::connect_with_pref(
             &node,

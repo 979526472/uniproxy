@@ -232,6 +232,7 @@ impl ClashProxyFields {
                     source_sub: None,
                     ip_preference: None,
                     openvpn: None,
+                    wireguard: None,
                 })
             }
             "trojan" => {
@@ -284,6 +285,7 @@ impl ClashProxyFields {
                     source_sub: None,
                     ip_preference: None,
                     openvpn: None,
+                    wireguard: None,
                 })
             }
             "hysteria2" | "hy2" => Some(ProxyNode {
@@ -315,6 +317,7 @@ impl ClashProxyFields {
                 source_sub: None,
                 ip_preference: None,
                 openvpn: None,
+                wireguard: None,
             }),
             "socks5" | "socks" => Some(ProxyNode {
                 protocol: "socks".to_string(),
@@ -345,6 +348,7 @@ impl ClashProxyFields {
                 source_sub: None,
                 ip_preference: None,
                 openvpn: None,
+                wireguard: None,
             }),
             "http" => Some(ProxyNode {
                 protocol: "http".to_string(),
@@ -375,6 +379,7 @@ impl ClashProxyFields {
                 source_sub: None,
                 ip_preference: None,
                 openvpn: None,
+                wireguard: None,
             }),
             "ss" | "shadowsocks" => {
                 let ss_method = self.cipher.trim().to_ascii_lowercase();
@@ -419,6 +424,7 @@ impl ClashProxyFields {
                     source_sub: None,
                     ip_preference: None,
                     openvpn: None,
+                    wireguard: None,
                 })
             }
             _ => None,
