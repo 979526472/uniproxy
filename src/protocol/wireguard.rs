@@ -836,6 +836,7 @@ enum TunnelCmd {
 struct StreamChannels {
     tx_to_tunnel: mpsc::Sender<Vec<u8>>,
     rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
+    tx_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
 }
 
 struct TcpStreamBridge {
@@ -843,6 +844,7 @@ struct TcpStreamBridge {
     connected_tx: Option<oneshot::Sender<io::Result<StreamChannels>>>,
     rx_from_app: Option<mpsc::Receiver<Vec<u8>>>,
     tx_to_app: Option<mpsc::Sender<Vec<u8>>>,
+    tx_waker: Option<Arc<std::sync::Mutex<Option<std::task::Waker>>>>,
     pending_write: VecDeque<u8>,
     app_closed: bool,
     connect_deadline: Instant,
@@ -866,6 +868,11 @@ struct TunnelHandle {
 fn tunnel_pool() -> &'static Mutex<HashMap<WgPoolKey, TunnelHandle>> {
     static POOL: OnceLock<Mutex<HashMap<WgPoolKey, TunnelHandle>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn handshake_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 async fn resolve_endpoint(server: &str, port: u16, pref: IpPreference) -> io::Result<SocketAddr> {
@@ -951,11 +958,13 @@ async fn run_tunnel_task(
     let mut sockets = SocketSet::new(vec![]);
     let mut streams: Vec<TcpStreamBridge> = Vec::new();
     let mut dns_queries: Vec<DnsQueryBridge> = Vec::new();
+    let mut dns_cache: HashMap<String, (Vec<IpAddr>, Instant)> = HashMap::new();
     let mut ephemeral_port: u16 = 40000;
     let mut last_activity = Instant::now();
     let mut last_send = Instant::now();
     let mut recv_buf = vec![0u8; 2048];
     let mut rekey_inflight: Option<(HandshakeInitState, Instant)> = None;
+    let mut prev_transport: Option<(TransportKeys, Instant)> = None;
     let mut next_dns_tx: u16 = 1;
 
     let mut tick = tokio::time::interval(Duration::from_millis(5));
@@ -965,6 +974,13 @@ async fn run_tunnel_task(
         let has_active = !streams.is_empty() || !dns_queries.is_empty();
         if !has_active && last_activity.elapsed() >= WG_IDLE_TIMEOUT {
             break;
+        }
+
+        // Expire previous transport keys shortly after rekey overlap window.
+        if let Some((_, retired_at)) = prev_transport.as_ref() {
+            if retired_at.elapsed() >= Duration::from_secs(15) {
+                prev_transport = None;
+            }
         }
 
         // Send periodic keepalive when enabled.
@@ -1007,8 +1023,8 @@ async fn run_tunnel_task(
                 match cmd {
                     Some(TunnelCmd::OpenTcp { target_ip, target_port, reply }) => {
                         last_activity = Instant::now();
-                        let rx_buf = TcpSocketBuffer::new(vec![0u8; 32768]);
-                        let tx_buf = TcpSocketBuffer::new(vec![0u8; 32768]);
+                        let rx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
                         let mut sock = TcpSocket::new(rx_buf, tx_buf);
                         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
                         let src_port = ephemeral_port;
@@ -1024,6 +1040,7 @@ async fn run_tunnel_task(
                                 connected_tx: Some(reply),
                                 rx_from_app: None,
                                 tx_to_app: None,
+                                tx_waker: None,
                                 pending_write: VecDeque::new(),
                                 app_closed: false,
                                 connect_deadline: Instant::now() + Duration::from_secs(10),
@@ -1032,6 +1049,14 @@ async fn run_tunnel_task(
                     }
                     Some(TunnelCmd::LookupDns { host, reply }) => {
                         last_activity = Instant::now();
+                        let cache_key = host.trim().to_ascii_lowercase();
+                        if let Some((ips, expires_at)) = dns_cache.get(&cache_key) {
+                            if Instant::now() < *expires_at {
+                                let _ = reply.send(Ok(ips.clone()));
+                                continue;
+                            }
+                            dns_cache.remove(&cache_key);
+                        }
                         let tx_id = next_dns_tx;
                         next_dns_tx = next_dns_tx.wrapping_add(1);
                         let rx_buf = UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 4], vec![0u8; 2048]);
@@ -1071,27 +1096,41 @@ async fn run_tunnel_task(
                 }
             }
             res = udp.recv(&mut recv_buf) => {
+                let mut process_pkt = |pkt: &[u8]| {
+                    if pkt.len() == HANDSHAKE_RESP_LEN && pkt[0] == MSG_HANDSHAKE_RESP {
+                        if let Some((ref init_state, _)) = rekey_inflight {
+                            if let Ok(new_keys) = process_handshake_resp(
+                                init_state,
+                                &params.static_secret,
+                                &params.static_pub_bytes,
+                                &params.psk,
+                                params.reserved,
+                                pkt,
+                            ) {
+                                let old = std::mem::replace(&mut transport, new_keys);
+                                prev_transport = Some((old, Instant::now()));
+                                rekey_inflight = None;
+                            }
+                        }
+                    } else if let Some(plain) = transport
+                        .decrypt_packet(pkt)
+                        .or_else(|| prev_transport.as_mut().and_then(|(old, _)| old.decrypt_packet(pkt)))
+                    {
+                        // Empty plaintext is a WireGuard keepalive packet.
+                        if !plain.is_empty() {
+                            device.rx_queue.push_back(plain);
+                            last_activity = Instant::now();
+                        }
+                    }
+                };
                 match res {
                     Ok(n) if n > 0 => {
-                        if n == HANDSHAKE_RESP_LEN && recv_buf[0] == MSG_HANDSHAKE_RESP {
-                            if let Some((ref init_state, _)) = rekey_inflight {
-                                if let Ok(new_keys) = process_handshake_resp(
-                                    init_state,
-                                    &params.static_secret,
-                                    &params.static_pub_bytes,
-                                    &params.psk,
-                                    params.reserved,
-                                    &recv_buf[..n],
-                                ) {
-                                    transport = new_keys;
-                                    rekey_inflight = None;
-                                }
-                            }
-                        } else if let Some(plain) = transport.decrypt_packet(&recv_buf[..n]) {
-                            // Empty plaintext is a WireGuard keepalive packet.
-                            if !plain.is_empty() {
-                                device.rx_queue.push_back(plain);
-                                last_activity = Instant::now();
+                        process_pkt(&recv_buf[..n]);
+                        // Drain queued datagrams in a batch to reduce per-packet poll overhead.
+                        for _ in 0..64 {
+                            match udp.try_recv(&mut recv_buf) {
+                                Ok(m) if m > 0 => process_pkt(&recv_buf[..m]),
+                                _ => break,
                             }
                         }
                     }
@@ -1122,13 +1161,16 @@ async fn run_tunnel_task(
 
             if let Some(reply) = st.connected_tx.take() {
                 if state == TcpState::Established {
-                    let (tx_to_tunnel, rx_from_app) = mpsc::channel(64);
-                    let (tx_to_app, rx_from_tunnel) = mpsc::channel(64);
+                    let (tx_to_tunnel, rx_from_app) = mpsc::channel(128);
+                    let (tx_to_app, rx_from_tunnel) = mpsc::channel(128);
+                    let tx_waker = Arc::new(std::sync::Mutex::new(None));
                     st.rx_from_app = Some(rx_from_app);
                     st.tx_to_app = Some(tx_to_app);
+                    st.tx_waker = Some(tx_waker.clone());
                     let _ = reply.send(Ok(StreamChannels {
                         tx_to_tunnel,
                         rx_from_tunnel,
+                        tx_waker,
                     }));
                 } else if matches!(state, TcpState::Closed | TcpState::TimeWait) {
                     let _ = reply.send(Err(io::Error::new(
@@ -1151,9 +1193,11 @@ async fn run_tunnel_task(
             }
 
             if let Some(rx) = st.rx_from_app.as_mut() {
-                while st.pending_write.len() < 32768 {
+                let mut popped = false;
+                while st.pending_write.len() < 65536 {
                     match rx.try_recv() {
                         Ok(chunk) => {
+                            popped = true;
                             if chunk.is_empty() {
                                 st.app_closed = true;
                                 break;
@@ -1164,6 +1208,13 @@ async fn run_tunnel_task(
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             st.app_closed = true;
                             break;
+                        }
+                    }
+                }
+                if popped {
+                    if let Some(w_slot) = st.tx_waker.as_ref() {
+                        if let Some(w) = w_slot.lock().ok().and_then(|mut g| g.take()) {
+                            w.wake();
                         }
                     }
                 }
@@ -1217,6 +1268,15 @@ async fn run_tunnel_task(
             let mut buf = [0u8; 1024];
             if let Ok((n, _)) = sock.recv_slice(&mut buf) {
                 if let Some(ips) = parse_dns_a_response(&buf[..n], dq.tx_id) {
+                    if dns_cache.len() >= 256 {
+                        dns_cache.retain(|_, (_, exp)| *exp > now);
+                    }
+                    if dns_cache.len() < 256 {
+                        dns_cache.insert(
+                            dq.host.trim().to_ascii_lowercase(),
+                            (ips.clone(), now + Duration::from_secs(60)),
+                        );
+                    }
                     if let Some(reply) = dq.reply.take() {
                         let _ = reply.send(Ok(ips));
                     }
@@ -1262,6 +1322,21 @@ async fn get_or_connect_tunnel(
     global_pref: IpPreference,
 ) -> io::Result<TunnelHandle> {
     let key = wg_pool_key(node);
+    {
+        let pool = tunnel_pool().lock().await;
+        if let Some(h) = pool.get(&key) {
+            if !h.cmd_tx.is_closed() {
+                return Ok(TunnelHandle {
+                    cmd_tx: h.cmd_tx.clone(),
+                    notify: h.notify.clone(),
+                });
+            }
+        }
+    }
+
+    // Serialize tunnel handshakes so concurrent requests do not race and
+    // overwrite each other's session on the WireGuard peer.
+    let _hs_guard = handshake_lock().lock().await;
     {
         let pool = tunnel_pool().lock().await;
         if let Some(h) = pool.get(&key) {
@@ -1338,6 +1413,7 @@ pub struct WireGuardStream {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
     notify: Arc<Notify>,
+    tx_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
     read_buf: Vec<u8>,
     read_pos: usize,
     pending_write: Option<Vec<u8>>,
@@ -1404,6 +1480,7 @@ impl WireGuardStream {
             tx: ch.tx_to_tunnel,
             rx: ch.rx_from_tunnel,
             notify: tunnel.notify,
+            tx_waker: ch.tx_waker,
             read_buf: Vec::new(),
             read_pos: 0,
             pending_write: None,
@@ -1447,7 +1524,7 @@ impl AsyncRead for WireGuardStream {
 impl AsyncWrite for WireGuardStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
@@ -1457,8 +1534,24 @@ impl AsyncWrite for WireGuardStream {
             match self.tx.try_send(prev) {
                 Ok(()) => self.notify.notify_one(),
                 Err(mpsc::error::TrySendError::Full(v)) => {
-                    self.pending_write = Some(v);
-                    return Poll::Pending;
+                    if let Ok(mut g) = self.tx_waker.lock() {
+                        *g = Some(cx.waker().clone());
+                    }
+                    // Retry once after registering waker to avoid lost wakeup.
+                    match self.tx.try_send(v) {
+                        Ok(()) => self.notify.notify_one(),
+                        Err(mpsc::error::TrySendError::Full(v2)) => {
+                            self.pending_write = Some(v2);
+                            self.notify.notify_one();
+                            return Poll::Pending;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "WG stream closed",
+                            )));
+                        }
+                    }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -1475,7 +1568,25 @@ impl AsyncWrite for WireGuardStream {
                 self.notify.notify_one();
                 Poll::Ready(Ok(max_chunk))
             }
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+            Err(mpsc::error::TrySendError::Full(v)) => {
+                if let Ok(mut g) = self.tx_waker.lock() {
+                    *g = Some(cx.waker().clone());
+                }
+                match self.tx.try_send(v) {
+                    Ok(()) => {
+                        self.notify.notify_one();
+                        Poll::Ready(Ok(max_chunk))
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.notify.notify_one();
+                        Poll::Pending
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "WG stream closed",
+                    ))),
+                }
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "WG stream closed",
