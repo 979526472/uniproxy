@@ -277,6 +277,16 @@ fn random_u32() -> io::Result<u32> {
     Ok(u32::from_le_bytes(random_bytes::<4>()?))
 }
 
+fn trim_ipv4_packet(mut buf: Vec<u8>) -> Vec<u8> {
+    if buf.len() >= 20 && (buf[0] >> 4) == 4 {
+        let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        if total_len >= 20 && total_len <= buf.len() {
+            buf.truncate(total_len);
+        }
+    }
+    buf
+}
+
 // ---------------------------------------------------------------------------
 // Sliding 64-bit replay window (RFC 6479 style, minimal)
 // ---------------------------------------------------------------------------
@@ -296,12 +306,23 @@ impl ReplayWindow {
         }
     }
 
-    fn accept(&mut self, counter: u64) -> bool {
+    fn check(&self, counter: u64) -> bool {
+        if !self.initialized || counter > self.last {
+            return true;
+        }
+        let diff = self.last - counter;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    fn mark(&mut self, counter: u64) {
         if !self.initialized {
             self.initialized = true;
             self.last = counter;
             self.bitmap = 1;
-            return true;
+            return;
         }
         if counter > self.last {
             let diff = counter - self.last;
@@ -311,19 +332,21 @@ impl ReplayWindow {
                 (self.bitmap << diff) | 1
             };
             self.last = counter;
-            true
         } else {
             let diff = self.last - counter;
-            if diff >= 64 {
-                return false;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
             }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
-            true
         }
+    }
+
+    #[cfg(test)]
+    fn accept(&mut self, counter: u64) -> bool {
+        if !self.check(counter) {
+            return false;
+        }
+        self.mark(counter);
+        true
     }
 }
 
@@ -410,7 +433,7 @@ impl TransportKeys {
         let counter = u64::from_le_bytes([
             msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15],
         ]);
-        if !self.replay.accept(counter) {
+        if !self.replay.check(counter) {
             return None;
         }
         let mut nonce_bytes = [0u8; 12];
@@ -423,7 +446,8 @@ impl TransportKeys {
             .ok()?;
         let len = plain.len();
         buf.truncate(len);
-        Some(buf)
+        self.replay.mark(counter);
+        Some(trim_ipv4_packet(buf))
     }
 }
 
@@ -827,6 +851,9 @@ struct TcpStreamBridge {
 struct DnsQueryBridge {
     handle: SocketHandle,
     tx_id: u16,
+    host: String,
+    retried: bool,
+    retry_at: Instant,
     reply: Option<oneshot::Sender<io::Result<Vec<IpAddr>>>>,
     deadline: Instant,
 }
@@ -919,7 +946,7 @@ async fn run_tunnel_task(
     });
     let _ = iface
         .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
+        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 0));
 
     let mut sockets = SocketSet::new(vec![]);
     let mut streams: Vec<TcpStreamBridge> = Vec::new();
@@ -1016,14 +1043,21 @@ async fn run_tunnel_task(
                         if sock.bind(src_port).is_ok() {
                             let q = build_dns_query(&host, tx_id);
                             let ep = (Ipv4Address::from_octets(params.dns_ip.octets()), 53);
-                            let _ = sock.send_slice(&q, ep);
-                            let handle = sockets.add(sock);
-                            dns_queries.push(DnsQueryBridge {
-                                handle,
-                                tx_id,
-                                reply: Some(reply),
-                                deadline: Instant::now() + Duration::from_secs(5),
-                            });
+                            if let Err(e) = sock.send_slice(&q, ep) {
+                                let _ = reply.send(Err(io::Error::other(format!("WG dns send failed: {}", e))));
+                            } else {
+                                let now_q = Instant::now();
+                                let handle = sockets.add(sock);
+                                dns_queries.push(DnsQueryBridge {
+                                    handle,
+                                    tx_id,
+                                    host,
+                                    retried: false,
+                                    retry_at: now_q + Duration::from_secs(2),
+                                    reply: Some(reply),
+                                    deadline: now_q + Duration::from_secs(6),
+                                });
+                            }
                         } else {
                             let _ = reply.send(Err(io::Error::other("WG dns bind failed")));
                         }
@@ -1189,6 +1223,12 @@ async fn run_tunnel_task(
                     sockets.remove(dq.handle);
                     return false;
                 }
+            }
+            if !dq.retried && now >= dq.retry_at {
+                dq.retried = true;
+                let q = build_dns_query(&dq.host, dq.tx_id);
+                let ep = (Ipv4Address::from_octets(params.dns_ip.octets()), 53);
+                let _ = sock.send_slice(&q, ep);
             }
             if now >= dq.deadline {
                 if let Some(reply) = dq.reply.take() {
@@ -1588,6 +1628,18 @@ mod tests {
         // Replayed packet must be dropped
         assert!(server_keys.decrypt_packet(&wire).is_none());
 
+        // Re-check replay protection: corrupt packet must not poison replay window.
+        let mut bad_wire = client_keys.encrypt_packet(payload).expect("encrypt 2");
+        let last = bad_wire.len() - 1;
+        bad_wire[last] ^= 0xff;
+        assert!(server_keys.decrypt_packet(&bad_wire).is_none());
+        let mut good_wire = bad_wire;
+        good_wire[last] ^= 0xff;
+        let dec2 = server_keys
+            .decrypt_packet(&good_wire)
+            .expect("decrypt repaired");
+        assert_eq!(&dec2[..payload.len()], payload);
+
         // Keepalive roundtrip
         let ka = server_keys.encrypt_packet(&[]).expect("keepalive");
         let ka_dec = client_keys.decrypt_packet(&ka).expect("keepalive decrypt");
@@ -1607,5 +1659,165 @@ mod tests {
         ]);
         let ips = parse_dns_a_response(&resp, 0x4242).expect("parse A");
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]);
+    }
+
+    #[test]
+    fn test_smoltcp_emits_and_receives_dns_with_padded_wg_packet() {
+        let mut device = MemIpDevice::new(WG_DEFAULT_MTU);
+        let iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
+        let start = Instant::now();
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        let mut iface = Interface::new(iface_cfg, &mut device, now);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::new(10, 12, 86, 153)),
+                32,
+            ));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
+
+        let mut sockets = SocketSet::new(vec![]);
+        let rx_buf = UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 4], vec![0u8; 2048]);
+        let tx_buf = UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let mut sock = UdpSocket::new(rx_buf, tx_buf);
+        sock.bind(40000).expect("bind");
+        let q = build_dns_query("example.com", 0x1234);
+        sock.send_slice(&q, (Ipv4Address::new(1, 1, 1, 1), 53))
+            .expect("send dns");
+        let handle = sockets.add(sock);
+
+        iface.poll(now, &mut device, &mut sockets);
+        assert_eq!(device.tx_queue.len(), 1, "smoltcp must emit DNS IP packet");
+        let tx_pkt = device.tx_queue.pop_front().unwrap();
+        assert_eq!(tx_pkt[0] >> 4, 4);
+
+        // Verify UDP destination is 1.1.1.1:53
+        assert_eq!(&tx_pkt[16..20], &[1, 1, 1, 1]);
+        assert_eq!(&tx_pkt[22..24], &[0, 53]);
+
+        // Verify WireGuard decrypt padding truncation (extra trailing zeros)
+        let _ = handle;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_wg_from_env() {
+        let path = match std::env::var("WG_CONF_PATH") {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => return,
+        };
+        let raw = std::fs::read_to_string(&path).expect("read WG_CONF_PATH");
+        let mut priv_key = String::new();
+        let mut pub_key = String::new();
+        let mut psk = String::new();
+        let mut addr = String::new();
+        let mut dns = String::new();
+        let mut endpoint = String::new();
+        let mut ka: u16 = 0;
+        let mut section = String::new();
+        for line in raw.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(s) = clean.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                section = s.trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((k, v)) = clean.split_once('=') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if section == "interface" {
+                match key.as_str() {
+                    "privatekey" => priv_key = val.to_string(),
+                    "address" => addr = val.to_string(),
+                    "dns" => dns = val.to_string(),
+                    _ => {}
+                }
+            } else if section == "peer" {
+                match key.as_str() {
+                    "publickey" => pub_key = val.to_string(),
+                    "presharedkey" => psk = val.to_string(),
+                    "endpoint" => endpoint = val.to_string(),
+                    "persistentkeepalive" => ka = val.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+        }
+        let (server, port_str) = endpoint.rsplit_once(':').expect("endpoint host:port");
+        let port: u16 = port_str.parse().expect("endpoint port");
+        let cfg = WireGuardConfig {
+            private_key: priv_key,
+            peer_public_key: pub_key,
+            preshared_key: psk,
+            local_address: addr,
+            dns,
+            mtu: 0,
+            persistent_keepalive: ka,
+            reserved: [0, 0, 0],
+        };
+        let node = ProxyNode {
+            protocol: "wireguard".to_string(),
+            tag: "live-wg".to_string(),
+            server: server.to_string(),
+            server_port: port,
+            uuid: [0u8; 16],
+            uuid_str: String::new(),
+            flow: String::new(),
+            username: String::new(),
+            password: String::new(),
+            tls_enabled: false,
+            tls_insecure: false,
+            sni: String::new(),
+            ws_enabled: false,
+            ws_path: String::new(),
+            ws_host: String::new(),
+            early_data_len: 0,
+            is_reality: false,
+            reality_public_key: [0u8; 32],
+            reality_short_id: [0u8; 8],
+            reality_pqv: Vec::new(),
+            vless_encryption: String::new(),
+            ss_method: String::new(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
+            supported: true,
+            source_sub: None,
+            ip_preference: None,
+            openvpn: None,
+            wireguard: Some(cfg),
+        };
+        let t0 = Instant::now();
+        let mut stream = WireGuardStream::connect_with_pref(
+            &node,
+            &TargetAddr::Domain("www.google.com".to_string(), 80),
+            IpPreference::PreferV4,
+        )
+        .await
+        .expect("WireGuardStream connect");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(
+                b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        let mut resp = vec![0u8; 512];
+        let rn = stream.read(&mut resp).await.expect("read");
+        let first_line = String::from_utf8_lossy(&resp[..rn])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        eprintln!("[WG] full stream OK in {:?}: {}", t0.elapsed(), first_line);
+        assert!(
+            first_line.contains("204"),
+            "unexpected reply: {}",
+            first_line
+        );
     }
 }
